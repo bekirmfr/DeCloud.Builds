@@ -36,7 +36,7 @@ const state = {
     statsData:      null,
     manifestsData:  null,
     diagData:       null,
-    received:       []     // readings of the last minute: { at, blocks }
+    received:       null   // moving average, see receiveSpeed
 };
 
 // ==================== Initialization ====================
@@ -140,17 +140,25 @@ function renderStorage() {
     }
 }
 
-// Blocks per minute from other stores, over the last minute. The counter starts again
-// at 0 when the block store restarts, and so does the measurement.
+// Blocks per minute from other stores: a moving average where a reading one minute old
+// counts half, so it follows a change in speed. The counter starts again at 0 when the
+// block store restarts, and so does the average.
 function receiveSpeed(blocks, now = Date.now()) {
     if (blocks == null) return '—';
-    const seen = state.received;
-    if (seen.length > 0 && blocks < seen[seen.length - 1].blocks) seen.length = 0;
-    seen.push({ at: now, blocks });
-    while (seen.length > 2 && now - seen[0].at > 60000 + CONFIG.refreshInterval / 2) seen.shift();
-    if (seen.length < 2) return 'measuring...';
-    const minutes = (now - seen[0].at) / 60000;
-    return formatNum(Math.round((blocks - seen[0].blocks) / minutes)) + ' / min';
+    let r = state.received;
+    if (!r || blocks < r.last) {
+        state.received = { at: now, last: blocks, blocks: 0, minutes: 0 };
+        return 'measuring...';
+    }
+    const minutes = (now - r.at) / 60000;
+    const olderWeight = Math.pow(0.5, minutes);
+    r = state.received = {
+        at: now,
+        last: blocks,
+        blocks: r.blocks * olderWeight + (blocks - r.last),
+        minutes: r.minutes * olderWeight + minutes
+    };
+    return r.minutes > 0 ? formatNum(Math.round(r.blocks / r.minutes)) + ' / min' : 'measuring...';
 }
 
 // ==================== Render: Identity ====================
