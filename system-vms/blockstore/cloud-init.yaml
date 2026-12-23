@@ -248,6 +248,8 @@ runcmd:
       else
         log "Disk of an earlier VM, checking"
         e2fsck -fy $DISK
+        # The node may have made the disk larger.
+        resize2fs $DISK
       fi
       echo "$DISK $DIR ext4 nodelalloc,noatime,nofail 0 2" >> /etc/fstab
       systemctl daemon-reload
