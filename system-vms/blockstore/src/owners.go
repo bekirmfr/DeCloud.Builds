@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"os"
@@ -70,7 +71,11 @@ func (o *ownerIndex) add(vmId, cidStr string) {
 		return
 	}
 	defer f.Close()
-	if _, err := f.WriteString(cidStr + "\n"); err != nil {
+	_, err = f.WriteString(cidStr + "\n")
+	if err == nil {
+		err = f.Sync() // like the block itself: see setup
+	}
+	if err != nil {
 		log.Printf("owner index: VM %s: %v", vmId, err)
 		return
 	}
@@ -144,7 +149,15 @@ func keys[V any](m map[string]V) []string {
 
 func writeFileAtomic(path string, data []byte) error {
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
+	f, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync() // or a sudden stop could leave an empty file under the new name
+	}
+	if err := errors.Join(err, f.Close()); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)

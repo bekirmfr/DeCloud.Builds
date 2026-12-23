@@ -524,7 +524,9 @@ func setup(ctx context.Context, cfg Config) (*BlockNode, error) {
 	if err != nil {
 		return nil, fmt.Errorf("shard func: %w", err)
 	}
-	fds, err := flatfs.CreateOrOpen(blocksDir, shardFn, false)
+	// true: a block is on the disk before it is confirmed. The node agent never sends a
+	// confirmed block again, so one lost in a sudden stop would be missing for good.
+	fds, err := flatfs.CreateOrOpen(blocksDir, shardFn, true)
 	if err != nil {
 		return nil, fmt.Errorf("open flatfs: %w", err)
 	}
