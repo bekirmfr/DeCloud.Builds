@@ -170,8 +170,18 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Load or generate persistent identity
-	privKey, err := loadOrCreateIdentity(cfg.DataDir)
+	// Standalone mode: this program does the jobs of the VM's helper scripts
+	// itself (see standalone.go). It waits here until the node agent has handed
+	// over the node's identity, and sets cfg.AdvertiseIP from the relay config.
+	var vm *standalone
+	var privKey crypto.PrivKey
+	var err error
+	if os.Getenv(standaloneEnv) == "1" {
+		vm, privKey, err = newStandalone(ctx, &cfg)
+	} else {
+		// Load or generate persistent identity
+		privKey, err = loadOrCreateIdentity(cfg.DataDir)
+	}
 	if err != nil {
 		log.Fatalf("Failed to load identity: %v", err)
 	}
@@ -304,14 +314,25 @@ func main() {
 	go retryBootstrap(ctx, h, cfg, state)
 
 	// Start HTTP API server (localhost-only — no external access)
-	go startAPIServer(cfg.APIPort, state)
+	api := newAPIMux(state)
+	go startAPIServer(cfg.APIPort, api)
+
+	// nil unless standalone: a nil channel is never ready.
+	var restart <-chan string
+	if vm != nil {
+		restart = vm.start(ctx, state, api)
+	}
 
 	log.Printf("DHT node is ready (peer ID: %s)", h.ID())
 
 	// Wait for shutdown signal
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	<-sigCh
+	select {
+	case <-sigCh:
+	case reason := <-restart:
+		log.Printf("Restarting: %s", reason)
+	}
 
 	log.Println("Shutting down DHT node...")
 	state.mu.Lock()
@@ -412,11 +433,16 @@ func loadIdentityFromNodeAgent(role string) (crypto.PrivKey, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&state); err != nil {
 		return nil, fmt.Errorf("decode state: %w", err)
 	}
-	if state.Ed25519PrivateKeyBase64 == "" {
+	return decodeIdentity(state.Ed25519PrivateKeyBase64)
+}
+
+// decodeIdentity turns the obligation state's base64 Ed25519 key into a libp2p key.
+func decodeIdentity(keyBase64 string) (crypto.PrivKey, error) {
+	if keyBase64 == "" {
 		return nil, fmt.Errorf("state missing ed25519PrivateKeyBase64")
 	}
 
-	seed, err := base64.StdEncoding.DecodeString(state.Ed25519PrivateKeyBase64)
+	seed, err := base64.StdEncoding.DecodeString(keyBase64)
 	if err != nil {
 		return nil, fmt.Errorf("decode Ed25519 seed: %w", err)
 	}
@@ -714,12 +740,111 @@ func parseMemInfoValue(line string) int64 {
 	return 0
 }
 
-// startAPIServer runs the HTTP health/status API.
-// Binds to 127.0.0.1 only — only localhost processes (dashboard, bootstrap-poll,
+// connectPeers dials each "/ip4/…/p2p/…" address and refreshes the routing table
+// when at least one is connected. Returns one result per address and the number
+// connected. Used by POST /connect and, in standalone mode, by the join loop.
+func connectPeers(ctx context.Context, state *NodeState, peers []string) ([]map[string]interface{}, int) {
+	results := make([]map[string]interface{}, 0, len(peers))
+	var connected int
+	for _, p := range peers {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+
+		ma, err := multiaddr.NewMultiaddr(p)
+		if err != nil {
+			results = append(results, map[string]interface{}{
+				"addr":  p,
+				"error": fmt.Sprintf("invalid multiaddr: %v", err),
+			})
+			continue
+		}
+
+		pi, err := peer.AddrInfoFromP2pAddr(ma)
+		if err != nil {
+			results = append(results, map[string]interface{}{
+				"addr":  p,
+				"error": fmt.Sprintf("invalid peer addr: %v", err),
+			})
+			continue
+		}
+
+		// Skip self
+		if pi.ID == state.host.ID() {
+			results = append(results, map[string]interface{}{
+				"addr":    p,
+				"skipped": "self",
+			})
+			continue
+		}
+
+		// Skip already-connected peers
+		if state.host.Network().Connectedness(pi.ID) == 1 { // Connected
+			results = append(results, map[string]interface{}{
+				"addr":      p,
+				"peerId":    pi.ID.String(),
+				"connected": true,
+				"skipped":   "already connected",
+			})
+			connected++
+			continue
+		}
+
+		if err := state.host.Connect(ctx, *pi); err != nil {
+			log.Printf("connect: failed to connect to %s: %v", pi.ID.String()[:12], err)
+			results = append(results, map[string]interface{}{
+				"addr":      p,
+				"peerId":    pi.ID.String(),
+				"connected": false,
+				"error":     err.Error(),
+			})
+		} else {
+			log.Printf("connect: connected to peer %s", pi.ID.String()[:12])
+			results = append(results, map[string]interface{}{
+				"addr":      p,
+				"peerId":    pi.ID.String(),
+				"connected": true,
+			})
+			connected++
+		}
+	}
+
+	// Trigger Kademlia routing table refresh after new connections.
+	// host.Connect() establishes the libp2p connection but does not
+	// walk the new peer's k-buckets. Bootstrap() does the DHT walk
+	// so routingTable > 0 immediately — essential for FindProviders
+	// and provider record announcement to work correctly.
+	if connected > 0 {
+		state.mu.Lock()
+		state.diag.BootstrapSuccess++
+		state.diag.LastBootstrapAt = time.Now()
+		state.diagLog.Add("bootstrap_connect", map[string]interface{}{
+			"connected": connected,
+			"total":     len(peers),
+		})
+		state.mu.Unlock()
+
+		go func() {
+			refreshCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if err := state.dht.Bootstrap(refreshCtx); err != nil {
+				log.Printf("connect: DHT bootstrap refresh error: %v", err)
+			} else {
+				log.Printf("connect: DHT routing table refreshed after %d new peer(s)", connected)
+			}
+		}()
+	}
+
+	return results, connected
+}
+
+// newAPIMux builds the HTTP health/status API. startAPIServer
+// binds it to 127.0.0.1 only — only localhost processes (dashboard, bootstrap-poll,
 // health checks) can reach it. External peers communicate via the libp2p TCP
 // port, not HTTP. No auth needed: if an attacker has code execution inside this
 // system VM, they already have access to the identity key and can kill the process.
-func startAPIServer(port string, state *NodeState) {
+func newAPIMux(state *NodeState) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	// ── GET /version ──────────────────────────────────────────────────────────
@@ -855,97 +980,7 @@ func startAPIServer(port string, state *NodeState) {
 			return
 		}
 
-		results := make([]map[string]interface{}, 0, len(payload.Peers))
-		var connected int
-		for _, p := range payload.Peers {
-			p = strings.TrimSpace(p)
-			if p == "" {
-				continue
-			}
-
-			ma, err := multiaddr.NewMultiaddr(p)
-			if err != nil {
-				results = append(results, map[string]interface{}{
-					"addr":  p,
-					"error": fmt.Sprintf("invalid multiaddr: %v", err),
-				})
-				continue
-			}
-
-			pi, err := peer.AddrInfoFromP2pAddr(ma)
-			if err != nil {
-				results = append(results, map[string]interface{}{
-					"addr":  p,
-					"error": fmt.Sprintf("invalid peer addr: %v", err),
-				})
-				continue
-			}
-
-			// Skip self
-			if pi.ID == state.host.ID() {
-				results = append(results, map[string]interface{}{
-					"addr":    p,
-					"skipped": "self",
-				})
-				continue
-			}
-
-			// Skip already-connected peers
-			if state.host.Network().Connectedness(pi.ID) == 1 { // Connected
-				results = append(results, map[string]interface{}{
-					"addr":      p,
-					"peerId":    pi.ID.String(),
-					"connected": true,
-					"skipped":   "already connected",
-				})
-				connected++
-				continue
-			}
-
-			if err := state.host.Connect(context.Background(), *pi); err != nil {
-				log.Printf("POST /connect: failed to connect to %s: %v", pi.ID.String()[:12], err)
-				results = append(results, map[string]interface{}{
-					"addr":      p,
-					"peerId":    pi.ID.String(),
-					"connected": false,
-					"error":     err.Error(),
-				})
-			} else {
-				log.Printf("POST /connect: connected to peer %s", pi.ID.String()[:12])
-				results = append(results, map[string]interface{}{
-					"addr":      p,
-					"peerId":    pi.ID.String(),
-					"connected": true,
-				})
-				connected++
-			}
-		}
-
-		// Trigger Kademlia routing table refresh after new connections.
-		// host.Connect() establishes the libp2p connection but does not
-		// walk the new peer's k-buckets. Bootstrap() does the DHT walk
-		// so routingTable > 0 immediately — essential for FindProviders
-		// and provider record announcement to work correctly.
-		if connected > 0 {
-			state.mu.Lock()
-			state.diag.BootstrapSuccess++
-			state.diag.LastBootstrapAt = time.Now()
-			state.diagLog.Add("bootstrap_connect", map[string]interface{}{
-				"connected": connected,
-				"total":     len(payload.Peers),
-			})
-			state.mu.Unlock()
-
-			go func() {
-				refreshCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				defer cancel()
-				if err := state.dht.Bootstrap(refreshCtx); err != nil {
-					log.Printf("POST /connect: DHT bootstrap refresh error: %v", err)
-				} else {
-					log.Printf("POST /connect: DHT routing table refreshed after %d new peer(s)", connected)
-				}
-			}()
-		}
+		results, connected := connectPeers(context.Background(), state, payload.Peers)
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{
@@ -1218,6 +1253,11 @@ func startAPIServer(port string, state *NodeState) {
 		json.NewEncoder(w).Encode(resp)
 	})
 
+	return mux
+}
+
+// startAPIServer serves the API on localhost.
+func startAPIServer(port string, mux http.Handler) {
 	addr := fmt.Sprintf("127.0.0.1:%s", port)
 	srv := &http.Server{
 		Addr:         addr,

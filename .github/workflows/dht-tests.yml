@@ -1,0 +1,27 @@
+name: DHT tests
+
+on:
+  pull_request:
+    paths:
+      - 'system-vms/dht/src/**'
+      - 'system-vms/dht/assets/dashboard.*' # the program embeds copies
+      - '.github/workflows/dht-tests.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: system-vms/dht/src
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.x'
+          cache-dependency-path: system-vms/dht/src/go.sum
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
