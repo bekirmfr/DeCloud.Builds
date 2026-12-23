@@ -10,8 +10,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 // Real stores on this machine: libp2p, gossip, HTTP API and disk, only with short intervals.
@@ -278,5 +280,37 @@ func TestSizesAfterRestart(t *testing.T) {
 	s = s.restart(t, false)
 	if after := s.usedBytes(); before == 0 || after != before {
 		t.Errorf("%d bytes before, %d after the restart", before, after)
+	}
+}
+
+// A confirmed block, and whose it is, must be on the disk and not only in memory: a sudden
+// stop takes the rest.
+func TestConfirmedBlockIsOnDisk(t *testing.T) {
+	s := startStore(t, Config{})
+	if code, body := s.post(t, "/blocks?owner="+testVM, block(1, "a")); code != http.StatusOK {
+		t.Fatalf("HTTP %d %s", code, body)
+	}
+	files, _ := filepath.Glob(filepath.Join(s.cfg.StorageDir, BlocksSubdir, "*", "*.data"))
+	if len(files) != 1 {
+		t.Fatalf("block files: %v", files)
+	}
+	for _, name := range append(files, s.owners.path(testVM)) {
+		f, err := os.Open(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+
+		// cachestat(2), Linux 6.5: which pages of the file are still to be written?
+		var all struct{ offset, length uint64 } // zero length: to the end
+		var pages struct{ cached, dirty, writing, evicted, recentlyEvicted uint64 }
+		const cachestat = 451
+		if _, _, errno := syscall.Syscall6(cachestat, f.Fd(), uintptr(unsafe.Pointer(&all)),
+			uintptr(unsafe.Pointer(&pages)), 0, 0, 0); errno != 0 {
+			t.Skipf("cachestat: %v", errno)
+		}
+		if pages.dirty+pages.writing > 0 {
+			t.Errorf("%s: %d pages are not on the disk yet", name, pages.dirty+pages.writing)
+		}
 	}
 }
