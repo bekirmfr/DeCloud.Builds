@@ -35,7 +35,8 @@ const state = {
     healthData:     null,
     statsData:      null,
     manifestsData:  null,
-    diagData:       null
+    diagData:       null,
+    received:       null   // moving average, see receiveSpeed
 };
 
 // ==================== Initialization ====================
@@ -125,6 +126,7 @@ function renderStorage() {
     setText('capacity-label', formatBytes(capacity));
     setText('usage-badge',    pct.toFixed(1) + '%');
     setText('block-count',    formatNum(d.blockCount || 0));
+    setText('receive-speed',  receiveSpeed(d.bitswapReceived));
     setText('manifest-count', formatNum((state.manifestsData?.manifests || []).length));
 
     // Bitswap from diagnostics
@@ -136,6 +138,27 @@ function renderStorage() {
         setText('bitswap-sent',     d.bitswapSent != null ? formatNum(d.bitswapSent) : '—');
         setText('bitswap-received', d.bitswapReceived != null ? formatNum(d.bitswapReceived) : '—');
     }
+}
+
+// Blocks per minute from other stores: a moving average where a reading one minute old
+// counts half, so it follows a change in speed. The counter starts again at 0 when the
+// block store restarts, and so does the average.
+function receiveSpeed(blocks, now = Date.now()) {
+    if (blocks == null) return '—';
+    let r = state.received;
+    if (!r || blocks < r.last) {
+        state.received = { at: now, last: blocks, blocks: 0, minutes: 0 };
+        return 'measuring...';
+    }
+    const minutes = (now - r.at) / 60000;
+    const olderWeight = Math.pow(0.5, minutes);
+    r = state.received = {
+        at: now,
+        last: blocks,
+        blocks: r.blocks * olderWeight + (blocks - r.last),
+        minutes: r.minutes * olderWeight + minutes
+    };
+    return r.minutes > 0 ? formatNum(Math.round(r.blocks / r.minutes)) + ' / min' : 'measuring...';
 }
 
 // ==================== Render: Identity ====================
