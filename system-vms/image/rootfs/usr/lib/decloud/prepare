@@ -1,0 +1,12 @@
+#!/bin/sh
+# Runs once at boot, before everything else.
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs -o mode=0755,size=16m run /run
+mount -o remount,rw /
+ip link set lo up
+ip link set eth0 up
+
+# The node agent takes this file as "the VM has finished setting up".
+# run-program creates it again once the program is in place.
+rm -f /var/lib/cloud/instance/boot-finished

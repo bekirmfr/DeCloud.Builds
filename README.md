@@ -48,6 +48,11 @@ system-vms/
       dashboard.css
       dashboard.js
     cloud-init.yaml
+  image/                          # Small disk image for VMs that run a single program
+    build.sh                      # Builds it: own Linux core, a few Alpine packages, rootfs/
+    kernel.config                 # What the Linux core contains
+    rootfs/                       # Start-up files; run-program fetches and starts the program
+    test.py                       # Starts the image and runs the node agent's checks
   shared/
     assets/                       # Scripts shared across multiple roles
       wg-mesh-enroll.sh
@@ -55,6 +60,7 @@ system-vms/
 .github/
   workflows/
     release-binaries.yml          # Builds and releases dht-node and blockstore-node
+    system-vm-image.yml           # Builds and tests the image; releases it on images/v* tags
     blockstore-tests.yml          # Tests the block store on every pull request
 ```
 

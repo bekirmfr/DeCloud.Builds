@@ -1,0 +1,119 @@
+# Builds and tests the system VMs' disk image (system-vms/image).
+#
+# - On a pull request that touches it: build and test.
+# - On a signed tag images/vX.Y.Z: build, test, and publish a release. Nothing is
+#   published when the tag is unsigned or a test fails.
+#
+# The release holds the image, its SHA256 and the list of what is inside. GitHub
+# signs a statement that this workflow built it; check that with
+#   gh attestation verify system-vm-amd64.qcow2 --repo bekirmfr/DeCloud.Builds
+
+name: System VM image
+
+on:
+  pull_request:
+    paths:
+      - 'system-vms/image/**'
+      - '.github/workflows/system-vm-image.yml'
+  push:
+    tags:
+      - 'images/v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # Same rule as release-binaries.yml: no build from an unsigned tag.
+      - name: Verify tag signature
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq '.object | .type + " " + .sha')
+          verified=false
+          if [ "${tag% *}" = tag ]; then
+            verified=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/${tag#* }" --jq .verification.verified)
+          fi
+          if [ "$verified" != true ]; then
+            echo "::error::$GITHUB_REF_NAME is not a signed tag. Make it with: git tag -s"
+            exit 1
+          fi
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.x'
+          cache-dependency-path: system-vms/dht/src/go.sum
+
+      - name: Install build and test tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q build-essential flex bison bc libelf-dev fdisk extlinux qemu-utils qemu-system-x86 genisoimage
+
+      - name: Build the image
+        run: sudo system-vms/image/build.sh "$PWD/dist"
+
+      - name: Build a program to run in it
+        working-directory: system-vms/dht/src
+        env:
+          CGO_ENABLED: '0'
+        run: go build -trimpath -ldflags='-s -w' -o "$RUNNER_TEMP/program" .
+
+      - name: Start it and run the node agent's checks
+        run: |
+          sudo chmod 666 /dev/kvm || true
+          system-vms/image/test.py dist/system-vm-amd64.qcow2 "$RUNNER_TEMP/program"
+
+      - name: Checksum
+        working-directory: dist
+        run: |
+          sha256sum system-vm-amd64.qcow2 | sudo tee system-vm-amd64.qcow2.sha256
+          cat system-vm-amd64.packages.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: system-vm-image
+          path: dist/
+          retention-days: 7
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write      # create the release
+      id-token: write      # sign the build statement
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: system-vm-image
+          path: dist/
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/system-vm-amd64.qcow2
+
+      - name: Release notes
+        run: |
+          {
+            echo "SHA256 of \`system-vm-amd64.qcow2\`: \`$(cut -d' ' -f1 dist/system-vm-amd64.qcow2.sha256)\`"
+            echo
+            echo "Contents:"
+            echo '```'
+            cat dist/system-vm-amd64.packages.txt
+            echo '```'
+          } > notes.md
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: "System VM image ${{ github.ref_name }}"
+          body_path: notes.md
+          files: dist/*
