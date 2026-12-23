@@ -127,7 +127,7 @@ SOURCE_HASH=$(find "$SCRIPT_DIR" \
     -not -path '*/.go-*' \
     -not -path '*/.gopath/*' \
     -not -path '*/.gocache/*' \
-    \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) \
+    \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' -o -path '*/dashboard/*' \) \
     | sort | xargs sha256sum 2>/dev/null | sha256sum | cut -d' ' -f1 || true)
 HASH_FILE="${OUTPUT_DIR}/.dht-node-source.sha256"
 

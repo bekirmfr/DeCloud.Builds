@@ -9,7 +9,12 @@ system-vms/
   compute-artifact-constants.sh   # Generates C# constants for TemplateSeederService
   dht/
     src/                          # Go source → compiled dht-node binary
-      main.go
+      main.go                     # Start-up, HTTP API
+      standalone.go               # Runs a VM without helper scripts (DECLOUD_STANDALONE=1)
+      mesh.go                     # Tunnel to the relay (standalone)
+      join.go                     # Registering and finding peers (standalone)
+      dashboard.go                # Serves the dashboard (standalone)
+      dashboard/                  # Copies of assets/dashboard.*, built into the binary
       go.mod
       go.sum
     assets/                       # Deployed as-is → inline data: URI artifacts
@@ -56,6 +61,7 @@ system-vms/
   workflows/
     release-binaries.yml          # Builds and releases dht-node and blockstore-node
     blockstore-tests.yml          # Tests the block store on every pull request
+    dht-tests.yml                 # Tests the DHT node on every pull request
 ```
 
 **`src/`** — Go source compiled by CI into raw ELF binaries. Published to GitHub
