@@ -1,7 +1,10 @@
 #cloud-config
 # DeCloud Block Store VM Cloud-Init Configuration — Role Layer
 # Runs a libp2p BitSwap block store for content-addressed storage.
-# Version: 4.4
+# Version: 4.5
+#
+# Changes from 4.4:
+#   - The blocks live on a data disk that the node keeps when it replaces this VM.
 #
 # Changes from 4.3:
 #   - Block transfers give way to other traffic (90-blockstore-transfers.conf).
@@ -99,7 +102,7 @@ write_files:
         "listen_port": __BLOCKSTORE_LISTEN_PORT__,
         "api_port": __BLOCKSTORE_API_PORT__,
         "created_at": "__TIMESTAMP__",
-        "version": "4.4",
+        "version": "4.5",
         "connectivity": "wireguard-mesh"
       }
 
@@ -149,6 +152,8 @@ write_files:
       Description=DeCloud Block Store Node
       After=network-online.target wg-quick@wg-mesh.service
       Wants=network-online.target wg-quick@wg-mesh.service
+      # Never start on the empty directory below the data disk.
+      RequiresMountsFor=/var/lib/decloud-blockstore
 
       [Service]
       User=root
@@ -222,6 +227,41 @@ write_files:
       WantedBy=multi-user.target
 
 runcmd:
+  # ── Data disk ────────────────────────────────────────────────────────────
+  # The node attaches the same disk to every BlockStore VM it creates, so the
+  # blocks outlive this VM. Format it only while its start is still all zeros,
+  # repair it otherwise (the last VM may have been stopped hard), and stop here
+  # if it can't be used: a store without its blocks must not look healthy.
+  # Nodes older than the data disk attach none; the blocks are then on the
+  # VM's own disk, as before.
+  # nodelalloc: a block is on disk before its name is. Otherwise a hard stop
+  # can leave empty files that the store would count as blocks it holds.
+  - |
+    DISK=/dev/disk/by-id/virtio-decloud-data
+    DIR=/var/lib/decloud-blockstore
+    log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] data-disk: $*" | tee -a /var/log/decloud-blockstore-bootstrap.log; }
+    mkdir -p $DIR
+    if [ -e $DISK ]; then
+      if cmp -s -n 1048576 $DISK /dev/zero; then
+        log "Empty disk, formatting"
+        mkfs.ext4 -q -m 0 $DISK
+      else
+        log "Disk of an earlier VM, checking"
+        e2fsck -fy $DISK
+        # The node may have made the disk larger.
+        resize2fs $DISK
+      fi
+      echo "$DISK $DIR ext4 nodelalloc,noatime,nofail 0 2" >> /etc/fstab
+      systemctl daemon-reload
+      if ! mount $DIR; then
+        log "FATAL: data disk can't be mounted, aborting cloud-init"
+        exit 1
+      fi
+      log "Mounted, $(df -h --output=used $DIR | tail -1 | tr -d ' ') used"
+    else
+      log "No data disk, blocks stay on the VM's own disk"
+    fi
+
   # ── BlockStore identity from NodeAgent obligation state ──────────────────
   # P0.9 standardization: cloud-init writes the identity file BEFORE the
   # binary starts. blockstore-node binary reads /var/lib/decloud-blockstore/
