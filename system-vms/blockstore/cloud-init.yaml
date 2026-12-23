@@ -1,7 +1,10 @@
 #cloud-config
 # DeCloud Block Store VM Cloud-Init Configuration — Role Layer
 # Runs a libp2p BitSwap block store for content-addressed storage.
-# Version: 4.3
+# Version: 4.4
+#
+# Changes from 4.3:
+#   - Block transfers give way to other traffic (90-blockstore-transfers.conf).
 #
 # Changes from 4.2:
 #   - Restored the canonical v4.1 identity-fetch block. v4.2 mistakenly
@@ -96,7 +99,7 @@ write_files:
         "listen_port": __BLOCKSTORE_LISTEN_PORT__,
         "api_port": __BLOCKSTORE_API_PORT__,
         "created_at": "__TIMESTAMP__",
-        "version": "4.3",
+        "version": "4.4",
         "connectivity": "wireguard-mesh"
       }
 
@@ -129,6 +132,15 @@ write_files:
               proxy_set_header Host $host;
           }
       }
+
+  # Copies share the node's internet line with the VMs on it. With the default
+  # (cubic) they fill the line until a queue builds up, and a page of a VM on a
+  # slow line then takes seconds. Vegas slows down as soon as a queue forms, and
+  # still uses the whole line when nothing else needs it.
+  - path: /etc/sysctl.d/90-blockstore-transfers.conf
+    permissions: '0644'
+    content: |
+      net.ipv4.tcp_congestion_control=vegas
 
   - path: /etc/systemd/system/decloud-blockstore.service
     permissions: '0644'
@@ -324,6 +336,10 @@ runcmd:
     else
       echo "[env] Environment endpoint not yet reachable — keeping stub; watcher will update on first tick"
     fi
+
+  # Before the service starts: a connection keeps the mode it was opened with.
+  # The kernel loads the module by itself. Later boots apply the file on their own.
+  - sysctl -p /etc/sysctl.d/90-blockstore-transfers.conf
 
   # ── nginx + service starts ───────────────────────────────────────────────
   - ln -sf /etc/nginx/sites-available/blockstore-proxy /etc/nginx/sites-enabled/
