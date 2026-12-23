@@ -1,0 +1,9 @@
+# busybox init. It starts each "respawn" line again whenever it exits.
+::sysinit:/usr/lib/decloud/prepare
+::respawn:/sbin/udhcpc -f -i eth0 -t 5 -T 2 -A 5
+::respawn:/usr/lib/decloud/run-program
+::respawn:/usr/lib/decloud/run-guest-agent
+::respawn:/usr/sbin/ntpd -n -p pool.ntp.org
+::respawn:/sbin/watchdog -F -t 5 -T 30 /dev/watchdog
+::ctrlaltdel:/sbin/reboot
+::shutdown:/bin/umount -a -r

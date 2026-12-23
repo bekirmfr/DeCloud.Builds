@@ -1,0 +1,9 @@
+#!/bin/sh
+# The node agent checks the VM's health through this. Its virtio port appears
+# under a number, not a name, because there is no udev here.
+for port in /sys/class/virtio-ports/*; do
+	if [ "$(cat "$port/name")" = org.qemu.guest_agent.0 ]; then
+		exec /usr/bin/qemu-ga -m virtio-serial -p "/dev/${port##*/}"
+	fi
+done
+sleep 5

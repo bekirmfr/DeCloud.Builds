@@ -1,0 +1,45 @@
+#!/bin/sh
+# Reads the settings the node agent put on the settings CD, fetches the VM's one
+# program if it is not on disk yet, and becomes it. init runs this again whenever
+# the program exits.
+#
+# The settings are the lines under "decloud_env: |" in user-data:
+#   PROGRAM_URL      where to fetch the program (node agent's artifact cache)
+#   PROGRAM_SHA256   what it must be; anything else is never run
+#   ...              everything else is passed to the program as its environment
+PROGRAM=/var/lib/decloud/program
+ENV=/run/program.env
+
+fail() {
+	echo "run-program: $*" >&2
+	sleep 5
+	exit 1
+}
+
+if [ ! -s $ENV ]; then
+	mkdir -p /run/settings
+	mount -t iso9660 -o ro /dev/sr0 /run/settings || fail "no settings CD"
+	sed -n '/^decloud_env: |/,/^[^ ]/s/^  \([A-Za-z_][A-Za-z0-9_]*=.*\)/\1/p' /run/settings/user-data >$ENV.new
+	umount /run/settings
+	[ -s $ENV.new ] || fail "no decloud_env settings in user-data"
+	mv $ENV.new $ENV
+fi
+
+# Not sourced by the shell: a value is text and never runs as a command.
+while IFS='=' read -r name value; do
+	export "$name=$value"
+done <$ENV
+
+matches() { echo "$PROGRAM_SHA256  $1" | sha256sum -c -s - 2>/dev/null; }
+
+if ! matches $PROGRAM; then
+	mkdir -p /var/lib/decloud
+	curl -sSf --max-time 120 -o $PROGRAM.new "$PROGRAM_URL" || fail "cannot fetch the program"
+	matches $PROGRAM.new || fail "the program is not the expected one"
+	chmod 0755 $PROGRAM.new
+	mv $PROGRAM.new $PROGRAM
+fi
+
+mkdir -p /var/lib/cloud/instance
+touch /var/lib/cloud/instance/boot-finished
+exec $PROGRAM
