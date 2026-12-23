@@ -35,7 +35,8 @@ const state = {
     healthData:     null,
     statsData:      null,
     manifestsData:  null,
-    diagData:       null
+    diagData:       null,
+    received:       []     // readings of the last minute: { at, blocks }
 };
 
 // ==================== Initialization ====================
@@ -125,6 +126,7 @@ function renderStorage() {
     setText('capacity-label', formatBytes(capacity));
     setText('usage-badge',    pct.toFixed(1) + '%');
     setText('block-count',    formatNum(d.blockCount || 0));
+    setText('receive-speed',  receiveSpeed(d.bitswapReceived));
     setText('manifest-count', formatNum((state.manifestsData?.manifests || []).length));
 
     // Bitswap from diagnostics
@@ -136,6 +138,19 @@ function renderStorage() {
         setText('bitswap-sent',     d.bitswapSent != null ? formatNum(d.bitswapSent) : '—');
         setText('bitswap-received', d.bitswapReceived != null ? formatNum(d.bitswapReceived) : '—');
     }
+}
+
+// Blocks per minute from other stores, over the last minute. The counter starts again
+// at 0 when the block store restarts, and so does the measurement.
+function receiveSpeed(blocks, now = Date.now()) {
+    if (blocks == null) return '—';
+    const seen = state.received;
+    if (seen.length > 0 && blocks < seen[seen.length - 1].blocks) seen.length = 0;
+    seen.push({ at: now, blocks });
+    while (seen.length > 2 && now - seen[0].at > 60000 + CONFIG.refreshInterval / 2) seen.shift();
+    if (seen.length < 2) return 'measuring...';
+    const minutes = (now - seen[0].at) / 60000;
+    return formatNum(Math.round((blocks - seen[0].blocks) / minutes)) + ' / min';
 }
 
 // ==================== Render: Identity ====================
