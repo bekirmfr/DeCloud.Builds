@@ -1,0 +1,27 @@
+name: Block store tests
+
+on:
+  pull_request:
+    paths:
+      - 'system-vms/blockstore/src/**'
+      - '.github/workflows/blockstore-tests.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: system-vms/blockstore/src
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.x'
+          cache-dependency-path: system-vms/blockstore/src/go.sum
+      - run: go vet ./...
+      # Includes networks of 2, 3 and 10 real stores on the runner.
+      - run: go test -race -count=1 -timeout 10m ./...

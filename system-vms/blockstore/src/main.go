@@ -9,39 +9,39 @@
 // Events:   GossipSub subscription for `decloud/blockstore/new-blocks`
 // API:      HTTP on 0.0.0.0:{BLOCKSTORE_API_PORT}
 //
-// LRU eviction at 85% capacity, hard refuse writes at 95%.
-// Adaptive XOR pull threshold based on local capacity utilization.
+// main.go       start-up, HTTP API, announcements
+// placement.go  which stores are alive, and which of them keeps a block
+// sync.go       getting the blocks this store has to keep
+// owners.go     which blocks belong to which VM, and which are outdated
+// space.go      how much room there is, and what may be deleted
 package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
+	stded25519 "crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
-	"math/big"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"sort"
-	stded25519 "crypto/ed25519"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
-	bsnetwork "github.com/ipfs/boxo/bitswap/network"
 	"github.com/ipfs/boxo/bitswap"
+	bsnetwork "github.com/ipfs/boxo/bitswap/network"
 	blockstore "github.com/ipfs/boxo/blockstore"
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
@@ -49,12 +49,11 @@ import (
 	"github.com/ipfs/go-datastore/mount"
 	flatfs "github.com/ipfs/go-ds-flatfs"
 	"github.com/libp2p/go-libp2p"
-	"github.com/libp2p/go-libp2p/core/crypto"
-	"github.com/libp2p/go-libp2p/core/host"
-	"github.com/libp2p/go-libp2p/core/network"
-	"github.com/libp2p/go-libp2p/core/peer"
 	dht "github.com/libp2p/go-libp2p-kad-dht"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	"github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
 	"github.com/multiformats/go-multihash"
 )
@@ -68,29 +67,21 @@ import (
 var Version = "dev"
 
 const (
-	GossipSubTopic             = "decloud/blockstore/new-blocks"
-	GossipSubVmDelTopic        = "decloud/blockstore/vm-deleted"
-	GossipSubPresenceTopic     = "decloud/blockstore/presence"
-	GossipSubNeedsReplicaTopic = "decloud/blockstore/needs-replica"
-	IdentityKeyFile     = "identity.key"
-	PeerIDFile          = "peer-id"
-	BlocksSubdir        = "blocks"
-	DagsSubdir          = "dags"   // ResourceManifest JSON files
-	OwnersSubdir        = "owners" // Per-VM CID owner index files
-	ConfirmedSubdir = "confirmed" // Per-VM confirmed-remote CID files
-	StorageDir          = "/var/lib/decloud-blockstore"
+	GossipSubTopic         = "decloud/blockstore/new-blocks"
+	GossipSubVmDelTopic    = "decloud/blockstore/vm-deleted"
+	GossipSubPresenceTopic = "decloud/blockstore/presence"
+	IdentityKeyFile        = "identity.key"
+	PeerIDFile             = "peer-id"
+	BlocksSubdir           = "blocks"
+	DagsSubdir             = "dags"   // ResourceManifest JSON files
+	OwnersSubdir           = "owners" // Per-VM CID owner index files
 
-	// GC thresholds
-	GCTriggerPercent = 85
-	GCHardLimit      = 95
-
-	// XOR proximity thresholds (fraction of keyspace, capacity-adaptive)
-	XORThresholdFull   = 0.05
-	XORThresholdMedium = 0.10
-	XORThresholdLight  = 0.20
+	// GCHardLimit: percent used at which even this node's own VMs can't write.
+	GCHardLimit = 95
 
 	// Block size for storage calculations (matches LazysyncDaemon BlockSizeBytes)
 	BlockSizeBytes = 1024 * 1024
+	MaxBlockBytes  = 64 * 1024 * 1024
 
 	// Bitswap fetch timeout
 	BitswapTimeout = 30 * time.Second
@@ -107,27 +98,15 @@ const (
 	// so more concurrency is appropriate. Under relay stress, dhtProvide()
 	// naturally slows down — workers self-throttle via blocking calls.
 	ReannounceWorkers = 16
-
-	// Buffered announcement queue fed by the GossipSub receive loop.
-	// Sized to absorb a full large overlay burst without dropping.
-	FetchQueueSize = 2000
 )
 
 const (
+	defaultStorageDir     = "/var/lib/decloud-blockstore"
 	expectedPeersFile     = "/var/lib/decloud-blockstore/expected-peers"
 	coldStartGraceSec     = 60
 	expectedPeersFreshSec = 120
 	defaultMeshMinPeers   = 1
 )
-
-// blockFetcher is the interface implemented by bitswap sessions.
-// Defined locally to avoid importing the exchange package.
-// Sessions send WANT messages to connected peers directly —
-// no DHT FindProviders needed when the peer is already connected.
-type blockFetcher interface {
-	GetBlock(context.Context, cid.Cid) (blocks.Block, error)
-	GetBlocks(context.Context, []cid.Cid) (<-chan blocks.Block, error)
-}
 
 // ═══════════════════════════════════════════════════════════════════
 // Diagnostic event log
@@ -251,6 +230,12 @@ type ResourceManifest struct {
 	// and include it in subsequent new-blocks GossipSub announcements. 0 = unset
 	// (ephemeral VM or pre-Phase-A daemon); omitted from JSON when zero.
 	ReplicationFactor int `json:"replicationFactor,omitempty"`
+	// AllBlocks: ChunkCIDs is the whole block list of the version. Earlier node agents
+	// send only what changed.
+	AllBlocks bool `json:"allBlocks,omitempty"`
+	// ConfirmedVersion is the version the orchestrator would rebuild the VM from. 0 if
+	// there is none, absent if the node agent could not find out.
+	ConfirmedVersion *int `json:"confirmedVersion,omitempty"`
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -258,6 +243,7 @@ type ResourceManifest struct {
 // ═══════════════════════════════════════════════════════════════════
 
 type Config struct {
+	StorageDir      string
 	ListenPort      int
 	APIPort         int
 	AdvertiseIP     string
@@ -271,6 +257,7 @@ type Config struct {
 
 func parseConfig() Config {
 	return Config{
+		StorageDir:      defaultStorageDir,
 		ListenPort:      envInt("BLOCKSTORE_LISTEN_PORT", 5001),
 		APIPort:         envInt("BLOCKSTORE_API_PORT", 5090),
 		AdvertiseIP:     envStr("BLOCKSTORE_ADVERTISE_IP", ""),
@@ -376,525 +363,49 @@ func splitPeers(s string) []string {
 // ═══════════════════════════════════════════════════════════════════
 
 type BlockNode struct {
-	cfg    Config
-	host   host.Host
-	dht    *dht.IpfsDHT
+	cfg            Config
+	host           host.Host
+	dht            *dht.IpfsDHT
 	pubsub         *pubsub.PubSub
 	newBlocksTopic *pubsub.Topic
 	bstore         blockstore.Blockstore
 	bsExch         *bitswap.Bitswap
 
-	// Bitswap sessions per libp2p peer ID — created on first use,
-	// reused to avoid repeated DHT FindProviders for the same peer.
-	// Sessions send WANT messages directly to connected peers.
-	peerSessions   map[peer.ID]blockFetcher
-	peerSessionsMu sync.Mutex
+	key [32]byte // place on the hash ring, see placement.go
 
-	// LRU tracking
+	// deleteMu: held for writing while blocks are chosen and deleted, for reading while
+	// one is stored and noted as needed. Otherwise a block could be deleted because an
+	// old version is outdated, just when a new version starts to use it.
+	deleteMu sync.RWMutex
+
+	// Blocks on disk
 	accessMu    sync.Mutex
 	accessTimes map[string]time.Time
 	blockSizes  map[string]int64
+	used        int64 // sum of blockSizes
+
+	owners   *ownerIndex
+	hostedMu sync.Mutex
+	hosted   map[string]*hostedVM // VMs on this node
+
+	storesMu sync.Mutex
+	stores   map[string]store // other block stores, by peer id
+
+	fetches      *fetchQueue
+	syncRequests chan struct{}
 
 	// Manifest registry
 	manifestsMu sync.RWMutex
 	manifests   map[string]*ResourceManifest
-
-	// Fetch worker pool — GossipSubFetchWorkers goroutines drain this queue.
-	// Replaces the per-announcement goroutine + semaphore pattern, which
-	// caused goroutine explosion on large bursts and lost blocks when the
-	// 5-minute semaphore wait expired before a slot became available.
-	fetchQueue chan NewBlockAnnouncement
 
 	// Counters
 	mu              sync.RWMutex
 	bitswapReceived uint64
 
 	// Diagnostics
-	diagLog *DiagLog
-	diag    DiagCounters
+	diagLog   *DiagLog
+	diag      DiagCounters
 	startTime time.Time
-
-	// Per-VM catchup state: debounced diff-check triggered on fetch completion.
-	// Key: vmId, Value: timer reset channel (send to reschedule, close to cancel).
-	catchupMu    sync.Mutex
-	catchupTimers map[string]chan struct{}
-
-	// Retry queue for failed GossipSub bitswap fetches (cold DHT / race on first fetch).
-	// Drained sequentially every 60s by startRetryLoop. Cap 500 — sized for several
-	// full overlay bursts. Per-CID attempt count capped at 3 via retryAttempts.
-	retryQueue    chan cid.Cid
-	retryAttempts sync.Map // string(cid) → int
-
-	// Needs-replica topic — published by runGC before each eviction so other peers
-	// holding the block can re-announce. Held on the struct so publishNeedsReplica
-	// (called from runGC, not a goroutine) can publish without re-joining.
-	needsReplicaTopic *pubsub.Topic
-
-	// needsReplicaCooldown — per-CID last-response timestamp (CID string → time.Time)
-	// to prevent thundering herd: when many peers observe the same eviction signal,
-	// only those whose cooldown has expired re-publish. Bounded in practice by total
-	// unique CIDs ever signaled; periodic cleanup via cleanupCooldownMaps (Phase C).
-	needsReplicaCooldown sync.Map
-
-	// Phase C: shared presence-mesh state replacing the per-goroutine seenPeerURLs.
-	// Populated by the presence subscription on every heartbeat. Read by the
-	// presence-loss monitor (30s tick) and the replication survey (5min tick).
-	presenceState *presenceState
-
-	// publishCooldown — per-CID last-publish timestamp for repair signals from
-	// the publisher side (presence-loss → needs-replica, survey → new-blocks).
-	// 15 min cadence prevents the survey from re-publishing the same CID on every
-	// 5-minute cycle when the network is slow to recover.
-	publishCooldown sync.Map
-}
-
-// ── Debounced per-VM catchup ─────────────────────────────────────────────────
-// Triggered on each successful fetch completion. Resets a 10-second timer per VM.
-// When the timer fires (burst settled), does ONE diff check against the source peer
-// and enqueues any missing CIDs. Self-repeating: new fetches from the enqueued CIDs
-// reschedule the timer, looping until the diff is empty.
-const catchupSettleDelay = 10 * time.Second
-
-func (n *BlockNode) scheduleCatchup(ctx context.Context, vmId, sourcePeerID string) {
-	n.catchupMu.Lock()
-	resetCh, exists := n.catchupTimers[vmId]
-	if !exists {
-		// First fetch for this VM in this burst — launch the catchup goroutine
-		resetCh = make(chan struct{}, 1)
-		n.catchupTimers[vmId] = resetCh
-		go n.runVMCatchup(ctx, vmId, sourcePeerID, resetCh)
-	}
-	n.catchupMu.Unlock()
-
-	// Signal the goroutine to reset its settle timer
-	select {
-	case resetCh <- struct{}{}:
-	default: // already a reset pending — fine
-	}
-}
-
-func (n *BlockNode) runVMCatchup(ctx context.Context, vmId, sourcePeerID string, resetCh chan struct{}) {
-	defer func() {
-		n.catchupMu.Lock()
-		delete(n.catchupTimers, vmId)
-		n.catchupMu.Unlock()
-	}()
-
-	timer := time.NewTimer(catchupSettleDelay)
-	defer timer.Stop()
-
-	for {
-		select {
-		case <-resetCh:
-			// Fetch activity still ongoing — reset the settle window
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			timer.Reset(catchupSettleDelay)
-
-		case <-timer.C:
-			// Burst settled — do ONE diff check
-			queued := n.diffAndEnqueue(ctx, vmId, sourcePeerID)
-			if queued == 0 {
-				// Fully caught up — exit
-				return
-			}
-			// Missing blocks enqueued; their fetch completions will reschedule
-			// this goroutine via scheduleCatchup. Exit now — don't double-run.
-			return
-
-		case <-ctx.Done():
-			return
-		}
-	}
-}
-
-// diffAndEnqueue compares the source peer's owner index for vmId against our
-// local owner index and enqueues any CIDs the peer has that we're missing.
-func (n *BlockNode) diffAndEnqueue(ctx context.Context, vmId, sourcePeerID string) int {
-	// Resolve peer HTTP API URL from peerstore addrs
-	peerID, err := peer.Decode(sourcePeerID)
-	if err != nil {
-		return 0
-	}
-	apiURL := n.resolveBlockstoreAPIURL(peerID)
-	if apiURL == "" {
-		return 0
-	}
-
-	// Fetch peer's CID list for this VM
-	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet,
-		fmt.Sprintf("%s/owners/%s", apiURL, vmId), nil)
-	if err != nil {
-		return 0
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil || resp.StatusCode != http.StatusOK {
-		return 0
-	}
-	defer resp.Body.Close()
-
-	var ownerCIDs struct {
-		CIDs []string `json:"cids"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&ownerCIDs); err != nil {
-		return 0
-	}
-
-	// Load our local CID set for this VM
-	localCIDs := n.loadLocalCIDSet(vmId)
-
-	queued := 0
-	for _, cidStr := range ownerCIDs.CIDs {
-		if _, have := localCIDs[cidStr]; have {
-			continue
-		}
-		c, err := cid.Decode(cidStr)
-		if err != nil {
-			continue
-		}
-		if exists, _ := n.bstore.Has(ctx, c); exists {
-			continue
-		}
-		select {
-		case n.fetchQueue <- NewBlockAnnouncement{
-			CID:          cidStr,
-			Size:         BlockSizeBytes,
-			SourcePeerID: sourcePeerID,
-			VMId:         vmId,
-		}:
-			queued++
-		default:
-			// Queue full — will catch next periodic cycle
-		}
-	}
-
-	if queued > 0 {
-		log.Printf("catchup: VM %s — %d missing blocks enqueued from peer %s",
-			vmId, queued, sourcePeerID[:12])
-	}
-	return queued
-}
-
-// ═══════════════════════════════════════════════════════════════════
-// Replication survey (Phase C self-healing)
-// ═══════════════════════════════════════════════════════════════════
-
-// ReplicationSurveyInterval — full survey cadence. 5 min matches the GC cycle
-// and the orchestrator's old audit cadence; the survey is now the primary
-// detector for the "replica node offline" failure class.
-const ReplicationSurveyInterval = 5 * time.Minute
-
-// ReplicationSurveyStartupDelay — gives the presence mesh time to form before
-// the first survey. 60s aligns with the heartbeat publish interval — by then
-// every live peer has at least one heartbeat in our presenceState.
-const ReplicationSurveyStartupDelay = 60 * time.Second
-
-// SurveyConcurrency — per-VM parallel /owners fetches. 16 mirrors the
-// orchestrator's MaxConcurrentProviderChecks for symmetric mesh load.
-const SurveyConcurrency = 16
-
-// startReplicationSurvey periodically checks that every local CID has enough
-// remote replicas. For each VM with RF > 0:
-//   1. Fetch /owners/{vmId} from every presence peer (concurrent, capped).
-//   2. Cache the results in presenceState.peers[*].ownerCids — used by the
-//      presence-loss monitor for fast-path repair on peer death.
-//   3. Count how many peers' indexes contain each local CID.
-//   4. For CIDs with count < RF, publish new-blocks (we hold the CID since
-//      it came from our own owner index — direct advertise > needs-replica
-//      indirection).
-//
-// Concurrency model: serial across VMs, parallel within each VM. The serial
-// outer loop keeps mesh load proportional to mesh size, not local VM count.
-func (n *BlockNode) startReplicationSurvey(ctx context.Context) {
-	select {
-	case <-time.After(ReplicationSurveyStartupDelay):
-	case <-ctx.Done():
-		return
-	}
-	ticker := time.NewTicker(ReplicationSurveyInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			n.runReplicationSurvey(ctx)
-		}
-	}
-}
-
-// peerSnapshot is a copy of presenceState data taken under read lock to
-// avoid holding the lock across HTTP fetches.
-type peerSnapshot struct {
-	peerID string
-	apiURL string
-}
-
-func (n *BlockNode) runReplicationSurvey(ctx context.Context) {
-	n.presenceState.mu.RLock()
-	peers := make([]peerSnapshot, 0, len(n.presenceState.peers))
-	for id, p := range n.presenceState.peers {
-		if p.apiURL != "" {
-			peers = append(peers, peerSnapshot{peerID: id, apiURL: p.apiURL})
-		}
-	}
-	n.presenceState.mu.RUnlock()
-
-	if len(peers) == 0 {
-		return // no mesh to survey against — solo node or pre-bootstrap
-	}
-
-	ownersDir := filepath.Join(StorageDir, OwnersSubdir)
-	entries, err := os.ReadDir(ownersDir)
-	if err != nil {
-		return
-	}
-
-	surveyed := 0
-	signaled := 0
-	for _, e := range entries {
-		if ctx.Err() != nil {
-			return
-		}
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".cids") {
-			continue
-		}
-		vmId := strings.TrimSuffix(e.Name(), ".cids")
-		meta, ok := n.loadOwnerMeta(vmId)
-		if !ok || meta.ReplicationFactor <= 0 {
-			continue // ephemeral (RF=0) or pre-Phase-A meta missing — skip
-		}
-		signaled += n.surveyVM(ctx, vmId, meta.ReplicationFactor, peers)
-		surveyed++
-	}
-	if surveyed > 0 {
-		n.diagLog.Add("replication_survey", map[string]interface{}{
-			"vms":      surveyed,
-			"peers":    len(peers),
-			"signaled": signaled,
-		})
-	}
-}
-
-// surveyVM checks one VM's replication. Returns the number of CIDs that
-// triggered a repair signal in this pass (for diagnostics).
-func (n *BlockNode) surveyVM(ctx context.Context, vmId string, rf int, peers []peerSnapshot) int {
-	// Parallel fetch with bounded concurrency.
-	sem := make(chan struct{}, SurveyConcurrency)
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	cidCount := make(map[string]int) // CID → count of peers holding it for this VM
-
-	for _, p := range peers {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(peerID, apiURL string) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			cids := n.fetchPeerOwnerCIDs(ctx, apiURL, vmId)
-			n.cacheOwnerCIDs(peerID, vmId, cids)
-			mu.Lock()
-			for _, c := range cids {
-				cidCount[c]++
-			}
-			mu.Unlock()
-		}(p.peerID, p.apiURL)
-	}
-	wg.Wait()
-
-	// For each local CID, check whether the network has enough copies. cidCount
-	// excludes us by construction (presence mesh doesn't include self), so the
-	// comparison "< RF" matches the orchestrator's "remote count < ReplicationFactor"
-	// semantic exactly.
-	localCIDs := n.loadLocalCIDSet(vmId)
-	signaled := 0
-	for cidStr := range localCIDs {
-		if cidCount[cidStr] >= rf {
-			continue
-		}
-		if !n.shouldPublishRepairSignal(cidStr) {
-			continue
-		}
-		// We hold this CID (it's from our local index), so the most direct
-		// repair is publishing it ourselves on new-blocks. XOR-close peers
-		// absorb via the existing bitswap path. publishNewBlock reads RF
-		// from owners/{vmId}.meta (Phase A) so the announcement is fully
-		// populated. Survey doesn't go through needs-replica because we ARE
-		// the source; the indirection through other holders is unnecessary.
-		c, err := cid.Decode(cidStr)
-		if err != nil {
-			continue
-		}
-		size := int64(BlockSizeBytes)
-		n.accessMu.Lock()
-		if s, ok := n.blockSizes[cidStr]; ok && s > 0 {
-			size = s
-		}
-		n.accessMu.Unlock()
-		n.publishNewBlock(c, size, vmId, meta_versionForCID(n, vmId))
-		signaled++
-		n.diagLog.Add("survey_underreplicated", map[string]interface{}{
-			"cid":      cidShort(cidStr),
-			"vmId":     vmId,
-			"observed": cidCount[cidStr],
-			"required": rf,
-		})
-	}
-	return signaled
-}
-
-// fetchPeerOwnerCIDs GETs /owners/{vmId} from a peer's blockstore API.
-// Returns nil on any error — caller treats missing as "peer doesn't hold
-// any blocks for this VM", which is the safe interpretation for repair
-// (under-counts trigger signals rather than over-counts hiding gaps).
-func (n *BlockNode) fetchPeerOwnerCIDs(ctx context.Context, apiURL, vmId string) []string {
-	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet,
-		fmt.Sprintf("%s/owners/%s", apiURL, vmId), nil)
-	if err != nil {
-		return nil
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil // 404 = peer doesn't have this VM, treated as zero CIDs
-	}
-	var data struct {
-		CIDs []string `json:"cids"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
-		return nil
-	}
-	return data.CIDs
-}
-
-// cacheOwnerCIDs stores the peer's owner index for a VM in presenceState so the
-// presence-loss monitor can signal needs-replica when the peer goes silent.
-// Silently drops if the peer has timed out between fetch start and cache write
-// (the peer entry no longer exists) — the next presence event will repopulate.
-func (n *BlockNode) cacheOwnerCIDs(peerID, vmId string, cids []string) {
-	n.presenceState.mu.Lock()
-	defer n.presenceState.mu.Unlock()
-	p, ok := n.presenceState.peers[peerID]
-	if !ok {
-		return
-	}
-	set := make(map[string]struct{}, len(cids))
-	for _, c := range cids {
-		set[c] = struct{}{}
-	}
-	p.ownerCids[vmId] = set
-}
-
-// meta_versionForCID returns the current manifest version for a VM from the
-// owner meta file. Best-effort: returns 0 if no meta file exists, which is
-// also what publishNewBlock historically used as the unset value.
-func meta_versionForCID(n *BlockNode, vmId string) int {
-	if meta, ok := n.loadOwnerMeta(vmId); ok {
-		return meta.ManifestVersion
-	}
-	return 0
-}
-
-// resolveBlockstoreAPIURL derives the blockstore HTTP API URL (port 5090) from
-// the peer's libp2p multiaddrs stored in the peerstore.
-func (n *BlockNode) resolveBlockstoreAPIURL(peerID peer.ID) string {
-	for _, ma := range n.host.Peerstore().Addrs(peerID) {
-		parts := strings.Split(ma.String(), "/")
-		for i, p := range parts {
-			if p == "ip4" && i+1 < len(parts) {
-				return fmt.Sprintf("http://%s:5090", parts[i+1])
-			}
-		}
-	}
-	return ""
-}
-
-// loadLocalCIDSet reads the owner CID index for a specific VM.
-func (n *BlockNode) loadLocalCIDSet(vmId string) map[string]struct{} {
-	result := make(map[string]struct{})
-	data, err := os.ReadFile(filepath.Join(StorageDir, OwnersSubdir, vmId+".cids"))
-	if err != nil {
-		return result
-	}
-	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-		if line = strings.TrimSpace(line); line != "" {
-			result[line] = struct{}{}
-		}
-	}
-	return result
-}
-
-// ownerMetadata persists per-VM replication policy on the blockstore.
-// Written by handleManifests POST (publisher side, from daemon) and by
-// handleNewBlockAnnouncement (receiver side, from peer GossipSub messages).
-// Read by publishNewBlock so each block announcement carries the current RF
-// without depending on orchestrator round-trips. Phase B/C consume this for
-// survey-loop and needs-replica decisions.
-type ownerMetadata struct {
-	ReplicationFactor int       `json:"replicationFactor"`
-	ManifestVersion   int       `json:"manifestVersion"`
-	LastUpdated       time.Time `json:"lastUpdated"`
-}
-
-// loadOwnerMeta returns the persisted RF policy for a VM. The second return is
-// false when no meta file exists yet — callers should treat this as "unknown",
-// not "RF=0 ephemeral" (the daemon never writes meta for ephemeral VMs, so
-// missing-file means either ephemeral OR pre-Phase-A; the two are conflated
-// safely because both should be skipped by RF-aware logic).
-func (n *BlockNode) loadOwnerMeta(vmId string) (ownerMetadata, bool) {
-	var meta ownerMetadata
-	if vmId == "" {
-		return meta, false
-	}
-	data, err := os.ReadFile(filepath.Join(StorageDir, OwnersSubdir, vmId+".meta"))
-	if err != nil {
-		return meta, false
-	}
-	if err := json.Unmarshal(data, &meta); err != nil {
-		return meta, false
-	}
-	return meta, true
-}
-
-// saveOwnerMeta writes owners/{vmId}.meta atomically. Idempotent — repeated
-// writes with the same content are harmless. Skips when rf <= 0 (ephemeral or
-// unknown) so we don't accumulate stale meta files for VMs that won't be
-// surveyed. The atomic write (tmp + rename) protects readers from torn JSON
-// during concurrent updates.
-func (n *BlockNode) saveOwnerMeta(vmId string, rf int, manifestVersion int) {
-	if rf <= 0 || vmId == "" {
-		return
-	}
-	meta := ownerMetadata{
-		ReplicationFactor: rf,
-		ManifestVersion:   manifestVersion,
-		LastUpdated:       time.Now().UTC(),
-	}
-	data, err := json.MarshalIndent(meta, "", "  ")
-	if err != nil {
-		return
-	}
-	path := filepath.Join(StorageDir, OwnersSubdir, vmId+".meta")
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
-		log.Printf("owner meta: write tmp failed for VM %s: %v", vmId, err)
-		return
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		log.Printf("owner meta: rename tmp failed for VM %s: %v", vmId, err)
-		_ = os.Remove(tmp)
-	}
 }
 
 func cidShort(s string) string {
@@ -948,34 +459,8 @@ func main() {
 	}
 	defer node.host.Close()
 
-	node.loadExistingAccessTimes(ctx)
-	node.loadExistingManifests(ctx)
-	node.connectBootstrapPeers(ctx)
-	go node.reannounceExistingBlocks(ctx)
-	go node.startRetryLoop(ctx)
-
-	if err := node.startGossipSubSubscription(ctx); err != nil {
-		log.Printf("Warning: GossipSub subscription failed: %v", err)
-	}
-	node.startPresenceTopic(ctx)
-	go node.startVmDeletedSubscription(ctx)
-	// Join needs-replica synchronously (Phase B) so the topic is registered
-	// before startGCLoop fires its first cycle — otherwise the first eviction
-	// burst would publish to a nil topic and silently drop its signals.
-	if err := node.startNeedsReplicaSubscription(ctx); err != nil {
-		log.Printf("Warning: needs-replica subscription failed: %v", err)
-	}
-	// Phase C self-healing background loops. Order doesn't matter — they
-	// share state via presenceState (populated by startPresenceTopic above)
-	// and the cooldown sync.Maps. All three are pure consumers/producers of
-	// existing signals; nothing else depends on their startup.
-	go node.startPresenceLossMonitor(ctx)
-	go node.startReplicationSurvey(ctx)
-	go node.startCooldownCleanup(ctx)
-	node.startHTTPServer(ctx)
-	go node.startGCLoop(ctx)
-	for i := 0; i < GossipSubFetchWorkers; i++ {
-		go node.runFetchWorker(ctx)
+	if err := node.start(ctx); err != nil {
+		log.Fatalf("Start failed: %v", err)
 	}
 
 	for _, addr := range node.host.Addrs() {
@@ -992,23 +477,49 @@ func main() {
 	time.Sleep(500 * time.Millisecond)
 }
 
+func (n *BlockNode) start(ctx context.Context) error {
+	if err := n.loadBlockSizes(ctx); err != nil {
+		return fmt.Errorf("read the blocks on disk: %w", err)
+	}
+	n.loadExistingManifests(ctx)
+	n.connectBootstrapPeers(ctx)
+	go n.reannounceExistingBlocks(ctx)
+
+	if err := n.startGossipSubSubscription(ctx); err != nil {
+		log.Printf("Warning: GossipSub subscription failed: %v", err)
+	}
+	if err := n.startPresence(ctx); err != nil {
+		return fmt.Errorf("join the presence topic: %w", err)
+	}
+	go n.startVmDeletedSubscription(ctx)
+	go n.runSync(ctx)
+	n.startHTTPServer(ctx)
+	for i := 0; i < GossipSubFetchWorkers; i++ {
+		go n.runFetchWorker(ctx)
+	}
+	return nil
+}
+
 // ═══════════════════════════════════════════════════════════════════
 // Setup
 // ═══════════════════════════════════════════════════════════════════
 
 func setup(ctx context.Context, cfg Config) (*BlockNode, error) {
-	for _, sub := range []string{"", BlocksSubdir, DagsSubdir, OwnersSubdir, ConfirmedSubdir} {
-		if err := os.MkdirAll(filepath.Join(StorageDir, sub), 0755); err != nil {
+	for _, sub := range []string{"", BlocksSubdir, DagsSubdir, OwnersSubdir} {
+		if err := os.MkdirAll(filepath.Join(cfg.StorageDir, sub), 0755); err != nil {
 			return nil, fmt.Errorf("create dir %s: %w", sub, err)
 		}
 	}
 
-	priv, err := loadIdentity(StorageDir)
+	cfg.StorageBytes = usableBytes(cfg.StorageBytes, cfg.StorageDir)
+	log.Printf("Usable storage: %d bytes", cfg.StorageBytes)
+
+	priv, err := loadIdentity(cfg.StorageDir)
 	if err != nil {
 		return nil, fmt.Errorf("identity: %w", err)
 	}
 
-	blocksDir := filepath.Join(StorageDir, BlocksSubdir)
+	blocksDir := filepath.Join(cfg.StorageDir, BlocksSubdir)
 	shardFn, err := flatfs.ParseShardFunc("/repo/flatfs/shard/v1/next-to-last/2")
 	if err != nil {
 		return nil, fmt.Errorf("shard func: %w", err)
@@ -1068,7 +579,7 @@ func setup(ctx context.Context, cfg Config) (*BlockNode, error) {
 
 	log.Printf("libp2p peer ID: %s", h.ID())
 
-	if err := os.WriteFile(filepath.Join(StorageDir, PeerIDFile),
+	if err := os.WriteFile(filepath.Join(cfg.StorageDir, PeerIDFile),
 		[]byte(h.ID().String()), 0644); err != nil {
 		log.Printf("Warning: could not write peer-id file: %v", err)
 	}
@@ -1102,13 +613,14 @@ func setup(ctx context.Context, cfg Config) (*BlockNode, error) {
 		accessTimes:  make(map[string]time.Time),
 		blockSizes:   make(map[string]int64),
 		manifests:    make(map[string]*ResourceManifest),
-		peerSessions: make(map[peer.ID]blockFetcher),
-		diagLog:       newDiagLog(diagLogCap),
-		fetchQueue:    make(chan NewBlockAnnouncement, FetchQueueSize),
-		catchupTimers: make(map[string]chan struct{}),
-		retryQueue:    make(chan cid.Cid, 500),
-		startTime:     time.Now(),
-		presenceState: &presenceState{peers: make(map[string]*presencePeer)},
+		key:          storeKey(h.ID().String()),
+		owners:       loadOwnerIndex(filepath.Join(cfg.StorageDir, OwnersSubdir)),
+		hosted:       loadHosted(filepath.Join(cfg.StorageDir, OwnersSubdir)),
+		stores:       make(map[string]store),
+		fetches:      newFetchQueue(),
+		syncRequests: make(chan struct{}, 1),
+		diagLog:      newDiagLog(diagLogCap),
+		startTime:    time.Now(),
 	}, nil
 }
 
@@ -1124,8 +636,9 @@ func setup(ctx context.Context, cfg Config) (*BlockNode, error) {
 // no self-creation, no HTTP fetch. cloud-init owns the file lifecycle.
 //
 // File format: raw 32-byte Ed25519 seed.
-//   cloud-init writes:  echo "$STATE" | jq -r '.ed25519PrivateKeyBase64' | base64 -d
-//   binary expects:     stded25519.SeedSize (32) bytes
+//
+//	cloud-init writes:  echo "$STATE" | jq -r '.ed25519PrivateKeyBase64' | base64 -d
+//	binary expects:     stded25519.SeedSize (32) bytes
 //
 // This binary expands the seed to the full 64-byte private key via
 // stded25519.NewKeyFromSeed before passing it to libp2p, which expects the
@@ -1273,9 +786,9 @@ type NewBlockAnnouncement struct {
 	SourcePeerID    string `json:"sourcePeerId"`
 	VMId            string `json:"vmId,omitempty"`            // owner VM — set by publisher, used by receiver to build owner index
 	ManifestVersion int    `json:"manifestVersion,omitempty"` // lazysync version at publish time — receivers
-	                                                           // drop announcements where their local version
-	                                                           // already equals or exceeds this value, avoiding
-	                                                           // redundant pulls of blocks from stale cycles
+	// drop announcements where their local version
+	// already equals or exceeds this value, avoiding
+	// redundant pulls of blocks from stale cycles
 	// ReplicationFactor lets receivers persist the RF policy locally on first pull
 	// (owners/{vmId}.meta), so they can later participate in RF-aware self-healing
 	// (Phase B+) without round-tripping to the orchestrator. 0 = unset (publisher
@@ -1325,187 +838,10 @@ func (n *BlockNode) startGossipSubSubscription(ctx context.Context) error {
 				"source": cidShort(ann.SourceNodeID),
 			})
 
-			// Enqueue for fetch worker pool. Non-blocking: if the queue is
-			// full (FetchQueueSize exceeded) the announcement is dropped.
-			// This is extremely unlikely — FetchQueueSize covers several full
-			// overlay cycles — and preferable to unbounded goroutine growth.
-			select {
-			case n.fetchQueue <- ann:
-			default:
-				n.diagLog.Add("fetch_queue_full", map[string]interface{}{
-					"cid": cidShort(ann.CID),
-				})
-			}
+			n.handleNewBlockAnnouncement(ann)
 		}
 	}()
 	return nil
-}
-
-// runFetchWorker is one of GossipSubFetchWorkers goroutines that drain
-// fetchQueue. Workers run for the lifetime of the node context.
-func (n *BlockNode) runFetchWorker(ctx context.Context) {
-	for {
-		select {
-		case ann := <-n.fetchQueue:
-			n.handleNewBlockAnnouncement(ctx, ann)
-		case <-ctx.Done():
-			return
-		}
-	}
-}
-
-func (n *BlockNode) handleNewBlockAnnouncement(ctx context.Context, ann NewBlockAnnouncement) {
-	c, err := cid.Decode(ann.CID)
-	if err != nil {
-		return
-	}
-	has, _ := n.bstore.Has(ctx, c)
-	if has {
-		return
-	}
-
-	// Version filtering removed: bstore.Has() below already skips blocks this
-	// node holds, making the version file check redundant. The version filter
-	// caused a migration regression — the ex-host's version file reflected the
-	// pre-migration manifest version (e.g. 5), causing it to drop all
-	// announcements from the new publisher which restarted at version 1.
-	usedBytes, _ := n.usedBytes(ctx)
-	usagePct := float64(usedBytes) / float64(n.cfg.StorageBytes) * 100
-	if usagePct >= GCHardLimit {
-		n.diagLog.Add("xor_reject", map[string]interface{}{
-			"cid":    cidShort(ann.CID),
-			"reason": "capacity_full",
-			"usage":  fmt.Sprintf("%.1f%%", usagePct),
-		})
-		return
-	}
-	if !n.isWithinXORThreshold(c, usagePct) {
-		n.mu.Lock()
-		n.diag.XORRejected++
-		n.mu.Unlock()
-		n.diagLog.Add("xor_reject", map[string]interface{}{
-			"cid":    cidShort(ann.CID),
-			"reason": "xor_too_far",
-			"usage":  fmt.Sprintf("%.1f%%", usagePct),
-		})
-		return
-	}
-	n.mu.Lock()
-	n.diag.XORAccepted++
-	n.mu.Unlock()
-
-	// Use a peer-specific session if the source peer ID is known and connected.
-	// ann.SourcePeerID is the libp2p peer ID of the publishing blockstore —
-	// set at publish time from n.host.ID(). This is reliable because it comes
-	// from the announcement payload, not from msg.ReceivedFrom (which is the
-	// relay hop). Targeting the source directly avoids the DHT FindProviders
-	// walk and resolves in milliseconds via WANT-BLOCK to the connected peer.
-	// Falls back to NewSession (DHT walk) if the peer ID is missing or the
-	// peer is not yet connected.
-	var fetcher blockFetcher
-	if ann.SourcePeerID != "" {
-		sourcePeer, parseErr := peer.Decode(ann.SourcePeerID)
-		if parseErr == nil && n.host.Network().Connectedness(sourcePeer) == network.Connected {
-			fetcher = n.sessionForPeer(ctx, sourcePeer)
-		}
-	}
-	if fetcher == nil {
-		fetcher = n.bsExch.NewSession(ctx)
-	}
-
-	fetchStart := time.Now()
-	pullCtx, cancel := context.WithTimeout(ctx, BitswapTimeout)
-	blk, err := fetcher.GetBlock(pullCtx, c)
-	fetchMs := time.Since(fetchStart).Milliseconds()
-	cancel()
-
-	if err != nil {
-		n.diagLog.Add("bitswap_fetch_fail", map[string]interface{}{
-			"cid":         cidShort(ann.CID),
-			"error":       err.Error(),
-			"duration_ms": fetchMs,
-		})
-		select {
-		case n.retryQueue <- c:
-		default:
-			n.diagLog.Add("retry_queue_full", map[string]interface{}{"cid": cidShort(ann.CID)})
-		}
-		return
-	}
-	n.diagLog.Add("bitswap_fetch", map[string]interface{}{
-		"cid":         cidShort(ann.CID),
-		"bytes":       len(blk.RawData()),
-		"duration_ms": fetchMs,
-		"source":      cidShort(ann.SourceNodeID),
-	})
-
-	if err := n.bstore.Put(ctx, blk); err != nil {
-		return
-	}
-	n.touchBlock(c.String(), int64(len(blk.RawData())))
-	n.mu.Lock()
-	n.bitswapReceived++
-	n.mu.Unlock()
-
-	// Announce ourselves as a provider to the DHT.
-	// dhtProvide retries with backoff to handle the DHT VM startup race.
-	announceErr := n.dhtProvide(ctx, c)
-	n.mu.Lock()
-	if announceErr != nil {
-		n.diag.DHTAnnounceFail++
-		n.diagLog.Add("dht_announce_fail", map[string]interface{}{
-			"cid":   cidShort(c.String()),
-			"error": announceErr.Error(),
-			"role":  "gossipsub_pull",
-		})
-	} else {
-		n.diag.DHTAnnounceSuccess++
-		n.diag.LastAnnounceAt = time.Now()
-		n.diagLog.Add("dht_announce", map[string]interface{}{
-			"cid":  cidShort(c.String()),
-			"role": "gossipsub_pull",
-		})
-	}
-	n.mu.Unlock()
-
-	log.Printf("Pulled block %s (%d bytes) via GossipSub + bitswap", ann.CID[:12], len(blk.RawData()))
-
-	// Schedule a debounced catchup diff-check against the source peer.
-	// Each successful fetch resets the timer — the diff runs once the burst
-	// settles, avoiding redundant GET /owners calls during an active seeding.
-	if ann.VMId != "" && ann.SourcePeerID != "" {
-		n.scheduleCatchup(ctx, ann.VMId, ann.SourcePeerID)
-	}
-
-	// Write to owner index so this node's /manifests endpoint reflects
-	// which tenant VMs it holds blocks for. This is the only mechanism
-	// by which remote (receiver) blockstores build their manifest view —
-	// no fan-out from the publisher; each node tracks ownership locally.
-	if ann.VMId != "" {
-		go func(ownerID, cidStr string) {
-			ownerFile := filepath.Join(StorageDir, OwnersSubdir, ownerID+".cids")
-			f, err := os.OpenFile(ownerFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-			if err != nil {
-				log.Printf("owner index: bitswap pull: failed to open %s: %v", ownerFile, err)
-				return
-			}
-			defer f.Close()
-			if _, err := fmt.Fprintln(f, cidStr); err != nil {
-				log.Printf("owner index: bitswap pull: failed to write CID %s: %v", cidStr[:12], err)
-			}
-		}(ann.VMId, ann.CID)
-	}
-
-	// Persist per-VM RF policy when the announcement carries it. Conditional
-	// on the announcement having a non-zero RF and on either no existing meta
-	// or a newer manifest version — avoids spurious rewrites on every block of
-	// a large burst. saveOwnerMeta is itself a no-op when rf <= 0, but this
-	// guard skips the read path too.
-	if ann.VMId != "" && ann.ReplicationFactor > 0 {
-		if existing, ok := n.loadOwnerMeta(ann.VMId); !ok || ann.ManifestVersion > existing.ManifestVersion {
-			n.saveOwnerMeta(ann.VMId, ann.ReplicationFactor, ann.ManifestVersion)
-		}
-	}
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1634,462 +970,9 @@ func (n *BlockNode) verifyVmDeletedEvent(evt VmDeletedEvent) error {
 	return nil
 }
 
-func (n *BlockNode) deleteOwnerBlocks(ctx context.Context, vmId string) {
-	ownerFile := filepath.Join(StorageDir, OwnersSubdir, vmId+".cids")
-	data, err := os.ReadFile(ownerFile)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return
-		}
-		log.Printf("deleteOwnerBlocks: read owner file failed for VM %s: %v", vmId, err)
-		return
-	}
-
-	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	deleted := 0
-	skipped := 0
-
-	for _, cidStr := range lines {
-		cidStr = strings.TrimSpace(cidStr)
-		if cidStr == "" {
-			continue
-		}
-		c, err := cid.Decode(cidStr)
-		if err != nil {
-			continue
-		}
-		others, _ := n.cidHasOtherOwners(vmId, cidStr)
-		if others {
-			skipped++
-			continue
-		}
-		if err := n.bstore.DeleteBlock(ctx, c); err != nil {
-			continue
-		}
-		n.accessMu.Lock()
-		delete(n.accessTimes, cidStr)
-		delete(n.blockSizes, cidStr)
-		n.accessMu.Unlock()
-		go func(c cid.Cid) {
-			wCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			_ = n.dht.Provide(wCtx, c, false)
-		}(c)
-		deleted++
-	}
-
-	if err := os.Remove(ownerFile); err != nil && !os.IsNotExist(err) {
-		log.Printf("deleteOwnerBlocks: failed to remove owner file for VM %s: %v", vmId, err)
-	}
-	log.Printf("deleteOwnerBlocks: VM %s — deleted %d blocks, skipped %d (shared owners)", vmId, deleted, skipped)
-}
-
 // ═══════════════════════════════════════════════════════════════════
-// Needs-replica GossipSub topic (Phase B self-healing)
+// Announcing blocks to the DHT
 // ═══════════════════════════════════════════════════════════════════
-
-// NeedsReplicaResponseCooldown bounds how often a single peer responds to
-// repeated needs-replica announcements for the same CID. 60s is well below
-// the 10-minute periodic reannouncePass, so cooldown doesn't suppress
-// genuine TTL refresh — only redundant reactive re-publishes within a single
-// eviction cascade.
-const NeedsReplicaResponseCooldown = 60 * time.Second
-
-// NeedsReplicaAnnouncement signals that the publisher is about to evict (or
-// just lost) a local replica of a block belonging to a tenant VM. Recipients
-// that hold the same CID re-publish on the new-blocks topic so XOR-close peers
-// can absorb the missing replica. Wire-compatible idempotency: receivers
-// check bstore.Has(cid) and a per-CID cooldown before acting, so duplicate or
-// echo announcements are harmless.
-type NeedsReplicaAnnouncement struct {
-	CID          string `json:"cid"`
-	VMId         string `json:"vmId,omitempty"`         // best-effort owner context (may be empty if publisher couldn't determine)
-	Reason       string `json:"reason,omitempty"`       // "lru_evict" | "confirmed_evict" | "survey" (Phase C) | "presence_loss" (Phase C)
-	SourcePeerID string `json:"sourcePeerId,omitempty"` // publisher's libp2p peer ID — used to skip our own echoes
-	Timestamp    string `json:"timestamp"`              // RFC3339
-}
-
-// publishNeedsReplica broadcasts a needs-replica announcement. Best-effort:
-// silent no-op if the topic isn't joined yet (startup race) or if marshal/
-// publish fails. Idempotent on the wire — receivers' bstore.Has + cooldown
-// guards make duplicate publishes harmless.
-func (n *BlockNode) publishNeedsReplica(cidStr, vmId, reason string) {
-	topic := n.needsReplicaTopic
-	if topic == nil {
-		return // startup race — GC fired before subscription joined; next eviction will signal
-	}
-	ann := NeedsReplicaAnnouncement{
-		CID:          cidStr,
-		VMId:         vmId,
-		Reason:       reason,
-		SourcePeerID: n.host.ID().String(),
-		Timestamp:    time.Now().UTC().Format(time.RFC3339),
-	}
-	data, err := json.Marshal(ann)
-	if err != nil {
-		return
-	}
-	pubCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := topic.Publish(pubCtx, data); err != nil {
-		n.diagLog.Add("needs_replica_publish_fail", map[string]interface{}{
-			"cid":    cidShort(cidStr),
-			"reason": reason,
-			"error":  err.Error(),
-		})
-		return
-	}
-	n.diagLog.Add("needs_replica_publish", map[string]interface{}{
-		"cid":    cidShort(cidStr),
-		"reason": reason,
-		"vmId":   vmId,
-	})
-}
-
-// shouldRespondToNeedsReplica returns true if the per-CID cooldown has elapsed.
-// Stores the current timestamp as a side effect when returning true, so the
-// caller commits to the response before publishing.
-func (n *BlockNode) shouldRespondToNeedsReplica(cidStr string) bool {
-	if v, ok := n.needsReplicaCooldown.Load(cidStr); ok {
-		if last, ok := v.(time.Time); ok && time.Since(last) < NeedsReplicaResponseCooldown {
-			return false
-		}
-	}
-	n.needsReplicaCooldown.Store(cidStr, time.Now())
-	return true
-}
-
-// startNeedsReplicaSubscription joins the needs-replica topic and runs the
-// receive loop. Returns once the topic is joined; the loop runs in a goroutine
-// until ctx is cancelled. Symmetric with startGossipSubSubscription — joining
-// synchronously avoids the GC-fires-before-topic-joined startup race.
-func (n *BlockNode) startNeedsReplicaSubscription(ctx context.Context) error {
-	topic, err := n.pubsub.Join(GossipSubNeedsReplicaTopic)
-	if err != nil {
-		return fmt.Errorf("join needs-replica topic: %w", err)
-	}
-	n.needsReplicaTopic = topic
-	sub, err := topic.Subscribe()
-	if err != nil {
-		return fmt.Errorf("subscribe to needs-replica: %w", err)
-	}
-	go func() {
-		log.Printf("Subscribed to GossipSub topic: %s", GossipSubNeedsReplicaTopic)
-		for {
-			msg, err := sub.Next(ctx)
-			if err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				log.Printf("needs-replica receive error: %v", err)
-				continue
-			}
-			if msg.ReceivedFrom == n.host.ID() {
-				continue // skip our own messages
-			}
-			var ann NeedsReplicaAnnouncement
-			if err := json.Unmarshal(msg.Data, &ann); err != nil {
-				continue
-			}
-			go n.handleNeedsReplica(ctx, ann)
-		}
-	}()
-	return nil
-}
-
-// handleNeedsReplica is the receive-side response. If we hold the block and
-// our per-CID cooldown has expired, re-publish on new-blocks so XOR-close
-// peers can absorb the missing replica via the existing bitswap path. The
-// publishNewBlock helper handles RF lookup from owners/{vmId}.meta (Phase A).
-func (n *BlockNode) handleNeedsReplica(ctx context.Context, ann NeedsReplicaAnnouncement) {
-	c, err := cid.Decode(ann.CID)
-	if err != nil {
-		return
-	}
-	has, _ := n.bstore.Has(ctx, c)
-	if !has {
-		return // we don't hold this block — nothing to re-announce
-	}
-	if !n.shouldRespondToNeedsReplica(ann.CID) {
-		n.diagLog.Add("needs_replica_cooldown_skip", map[string]interface{}{
-			"cid":    cidShort(ann.CID),
-			"reason": ann.Reason,
-		})
-		return
-	}
-	// Look up block size from our LRU tracking (best-effort; default to
-	// BlockSizeBytes if missing, which is correct for VM overlay blocks).
-	n.accessMu.Lock()
-	size := n.blockSizes[ann.CID]
-	n.accessMu.Unlock()
-	if size == 0 {
-		size = BlockSizeBytes
-	}
-	// Re-publish via the normal publisher. publishNewBlock reads owners/{vmId}.meta
-	// (Phase A) for RF, so downstream receivers continue to populate their meta
-	// files from this announcement without orchestrator involvement.
-	n.publishNewBlock(c, size, ann.VMId, 0)
-	n.diagLog.Add("needs_replica_response", map[string]interface{}{
-		"cid":    cidShort(ann.CID),
-		"reason": ann.Reason,
-		"source": cidShort(ann.SourcePeerID),
-	})
-}
-
-// XOR proximity
-// ═══════════════════════════════════════════════════════════════════
-
-// presenceHeartbeat is published periodically on the presence topic.
-// Carries the HTTP API URL so peers can call /owners for block catchup.
-type presenceHeartbeat struct {
-	PeerID string `json:"peerId"`
-	APIURL string `json:"apiUrl"`
-}
-
-// presencePeer is the in-memory state for one peer in the presence mesh.
-// Updated on each heartbeat receive (apiURL, lastHeartbeat) and on each
-// replication survey cycle (ownerCids cache, refreshed from /owners/{vmId}).
-// ownerCids: vmId → set of CIDs the peer claims to hold for that VM, used by
-// the presence-loss monitor to signal needs-replica when this peer goes silent.
-type presencePeer struct {
-	apiURL        string
-	lastHeartbeat time.Time
-	ownerCids     map[string]map[string]struct{}
-}
-
-// presenceState is the shared liveness view of the blockstore mesh. Multiple
-// goroutines read and write it (presence subscription on heartbeat, presence
-// monitor on timeout, replication survey on cache refresh) so all accesses
-// go through mu. Bounded by the number of unique peer IDs ever seen; entries
-// are removed on heartbeat timeout, so steady-state size matches the live mesh.
-type presenceState struct {
-	mu    sync.RWMutex
-	peers map[string]*presencePeer // key: peer ID string
-}
-
-// startPresenceTopic joins the blockstore-only presence topic.
-// DHT VMs never join this topic — ListPeers(presence) = exact blockstore count.
-// Also publishes heartbeats and triggers owner-based catchup for new peers.
-func (n *BlockNode) startPresenceTopic(ctx context.Context) {
-	topic, err := n.pubsub.Join(GossipSubPresenceTopic)
-	if err != nil {
-		log.Printf("Warning: could not join presence topic: %v", err)
-		return
-	}
-	sub, err := topic.Subscribe()
-	if err != nil {
-		log.Printf("Warning: could not subscribe to presence topic: %v", err)
-		return
-	}
-	log.Printf("Subscribed to GossipSub topic: %s", GossipSubPresenceTopic)
-
-	// Publish heartbeat so peers know our API URL for catchup.
-	apiURL := fmt.Sprintf("http://%s:%d", n.cfg.AdvertiseIP, n.cfg.APIPort)
-	hb, _ := json.Marshal(presenceHeartbeat{
-		PeerID: n.host.ID().String(),
-		APIURL: apiURL,
-	})
-	go func() {
-		time.Sleep(2 * time.Second) // wait for mesh to form
-		_ = topic.Publish(ctx, hb)
-		ticker := time.NewTicker(60 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				_ = topic.Publish(ctx, hb)
-			}
-		}
-	}()
-
-	// Watch for peers. On every heartbeat, update the shared presenceState
-	// (replaces the per-goroutine seenPeerURLs map — Phase C makes this state
-	// readable by the presence-loss monitor and the replication survey). Only
-	// trigger catchup when a peer is new or its APIURL changed; repeated
-	// heartbeats with the same peerID+URL refresh the timestamp silently.
-	go func() {
-		for {
-			msg, err := sub.Next(ctx)
-			if err != nil {
-				return
-			}
-			if msg.ReceivedFrom == n.host.ID() {
-				continue
-			}
-			var hb presenceHeartbeat
-			if err := json.Unmarshal(msg.Data, &hb); err != nil || hb.APIURL == "" {
-				continue
-			}
-
-			n.presenceState.mu.Lock()
-			existing, ok := n.presenceState.peers[hb.PeerID]
-			urlChanged := !ok || existing.apiURL != hb.APIURL
-			if ok {
-				existing.apiURL = hb.APIURL
-				existing.lastHeartbeat = time.Now()
-			} else {
-				n.presenceState.peers[hb.PeerID] = &presencePeer{
-					apiURL:        hb.APIURL,
-					lastHeartbeat: time.Now(),
-					ownerCids:     make(map[string]map[string]struct{}),
-				}
-			}
-			n.presenceState.mu.Unlock()
-
-			if !urlChanged {
-				continue
-			}
-			libp2pPeerID, parseErr := peer.Decode(hb.PeerID)
-			if parseErr != nil {
-				log.Printf("Presence: could not parse peer ID %s: %v", hb.PeerID, parseErr)
-				continue
-			}
-			log.Printf("Presence: peer %s at %s — starting owner catchup",
-				cidShort(hb.PeerID), hb.APIURL)
-			go n.performCatchupFromPeer(ctx, hb.APIURL, libp2pPeerID)
-		}
-	}()
-}
-
-// performCatchupFromPeer fetches owner CID lists from a peer via HTTP
-// (metadata only) and pulls missing blocks via bitswap session.
-// The session sends WANT messages directly to peerID — no DHT walk.
-// Called once per newly discovered peer, never repeated for the same peer.
-func (n *BlockNode) performCatchupFromPeer(ctx context.Context, peerAPIURL string, peerID peer.ID) {
-	client := &http.Client{Timeout: 30 * time.Second}
-	// Persistent session for this peer — WANT messages go directly to
-	// peerID without DHT FindProviders, even for historical blocks.
-	session := n.sessionForPeer(ctx, peerID)
-
-	// Step 1: discover which VMs the peer has blocks for
-	resp, err := client.Get(peerAPIURL + "/owners")
-	if err != nil {
-		log.Printf("catchup: failed to fetch owner list from %s: %v", peerAPIURL, err)
-		return
-	}
-	var ownerList struct {
-		VmIds []string `json:"vmIds"`
-	}
-	json.NewDecoder(resp.Body).Decode(&ownerList)
-	resp.Body.Close()
-
-	if len(ownerList.VmIds) == 0 {
-		return
-	}
-	log.Printf("catchup: peer has %d VM(s) — checking for missing blocks", len(ownerList.VmIds))
-
-	pulled, skipped := 0, 0
-
-	// Step 2: for each VM, collect missing CIDs and batch-fetch via session
-	for _, vmId := range ownerList.VmIds {
-		if ctx.Err() != nil {
-			return
-		}
-		resp, err := client.Get(peerAPIURL + "/owners/" + vmId)
-		if err != nil {
-			continue
-		}
-		var ownerCids struct {
-			Cids []string `json:"cids"`
-		}
-		json.NewDecoder(resp.Body).Decode(&ownerCids)
-		resp.Body.Close()
-
-		// Filter to blocks we're responsible for and don't yet have
-		var missingCIDs []cid.Cid
-		for _, cidStr := range ownerCids.Cids {
-			if ctx.Err() != nil {
-				return
-			}
-			c, err := cid.Decode(cidStr)
-			if err != nil {
-				continue
-			}
-			if has, _ := n.bstore.Has(ctx, c); has {
-				skipped++
-				continue
-			}
-			usedBytes, _ := n.usedBytes(ctx)
-			usagePct := float64(usedBytes) / float64(n.cfg.StorageBytes) * 100
-			if usagePct >= GCHardLimit {
-				log.Printf("catchup: storage full — stopping")
-				return
-			}
-			if !n.isWithinXORThreshold(c, usagePct) {
-				skipped++
-				continue
-			}
-			missingCIDs = append(missingCIDs, c)
-		}
-
-		if len(missingCIDs) == 0 {
-			continue
-		}
-
-		// Batch-fetch all missing blocks via the peer session.
-		// GetBlocks sends a single WANT list to the peer — far more
-		// efficient than one GetBlock call per CID.
-		fetchTimeout := time.Duration(len(missingCIDs)+1) * 10 * time.Second
-		fetchCtx, cancelFetch := context.WithTimeout(ctx, fetchTimeout)
-		blockCh, err := session.GetBlocks(fetchCtx, missingCIDs)
-		if err != nil {
-			cancelFetch()
-			log.Printf("catchup: GetBlocks failed for VM %s: %v", vmId, err)
-			continue
-		}
-		for blk := range blockCh {
-			if err := n.bstore.Put(ctx, blk); err != nil {
-				continue
-			}
-			cidStr := blk.Cid().String()
-			n.touchBlock(cidStr, int64(len(blk.RawData())))
-			n.mu.Lock()
-			n.bitswapReceived++
-			n.mu.Unlock()
-			go func(c cid.Cid) {
-				aCtx, aCancel := context.WithTimeout(context.Background(), 15*time.Second)
-				defer aCancel()
-				_ = n.dht.Provide(aCtx, c, true)
-			}(blk.Cid())
-			// Write to owner index — the catchup path knows vmId from the
-			// /owners list it fetched from the peer. Without this, blocks
-			// pulled via catchup are present and DHT-announced but invisible
-			// to /owners/{vmId} queries and the replication survey.
-			go func(ownerID, cStr string) {
-				ownerFile := filepath.Join(StorageDir, OwnersSubdir, ownerID+".cids")
-				f, err := os.OpenFile(ownerFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-				if err != nil {
-					return
-				}
-				defer f.Close()
-				fmt.Fprintln(f, cStr)
-			}(vmId, cidStr)
-			n.diagLog.Add("catchup_fetch", map[string]interface{}{
-				"cid": cidShort(cidStr), "vmId": vmId,
-			})
-			pulled++
-		}
-		cancelFetch()
-	}
-	log.Printf("catchup: complete — pulled %d, skipped %d", pulled, skipped)
-}
-
-// sessionForPeer returns a cached bitswap session for the given peer,
-// creating one if it doesn't exist. Sessions remember which peers
-// have which blocks and send WANT messages directly to connected
-// peers — no DHT FindProviders walk needed.
-func (n *BlockNode) sessionForPeer(ctx context.Context, p peer.ID) blockFetcher {
-	n.peerSessionsMu.Lock()
-	defer n.peerSessionsMu.Unlock()
-	if s, ok := n.peerSessions[p]; ok {
-		return s
-	}
-	s := n.bsExch.NewSession(ctx)
-	n.peerSessions[p] = s
-	return s
-}
 
 // liveAnnounceSem bounds concurrent write-path Provide calls. A full-overlay seed
 // pushes hundreds of blocks near-simultaneously; an unbounded Provide goroutine per
@@ -2097,6 +980,42 @@ func (n *BlockNode) sessionForPeer(ctx context.Context, p peer.ID) blockFetcher 
 // "context deadline exceeded" announce storm). Overflow is NOT lost — the periodic
 // reannounce republishes any block whose live announce slot was unavailable.
 var liveAnnounceSem = make(chan struct{}, 8)
+
+// announceToDHT announces a block now if there is a free slot. Otherwise reannouncePass
+// does it, instead of a storm of announcements that all run into their deadlines.
+func (n *BlockNode) announceToDHT(c cid.Cid) {
+	select {
+	case liveAnnounceSem <- struct{}{}:
+		go func(c cid.Cid) {
+			defer func() { <-liveAnnounceSem }()
+			announceCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			announceErr := n.dhtProvide(announceCtx, c)
+			n.mu.Lock()
+			if announceErr != nil {
+				n.diag.DHTAnnounceFail++
+				n.diagLog.Add("dht_announce_fail", map[string]interface{}{
+					"cid":   cidShort(c.String()),
+					"error": announceErr.Error(),
+					"role":  "provide",
+				})
+			} else {
+				n.diag.DHTAnnounceSuccess++
+				n.diag.LastAnnounceAt = time.Now()
+				n.diagLog.Add("dht_announce", map[string]interface{}{
+					"cid":  cidShort(c.String()),
+					"role": "provide",
+				})
+			}
+			n.mu.Unlock()
+		}(c)
+	default:
+		n.diagLog.Add("dht_announce_deferred", map[string]interface{}{
+			"cid":  cidShort(c.String()),
+			"role": "provide",
+		})
+	}
+}
 
 // dhtProvide announces CID c to the DHT with retry backoff.
 // Retries handle the race between blockstore and DHT VM startup after
@@ -2125,424 +1044,8 @@ func (n *BlockNode) dhtProvide(ctx context.Context, c cid.Cid) error {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// Presence-loss monitor (Phase C self-healing)
-// ═══════════════════════════════════════════════════════════════════
-
-// PresenceTimeout — how long after the last heartbeat we consider a peer gone.
-// Anchor: 3× heartbeat interval (60s × 3 = 180s). Two missed heartbeats might
-// be network jitter; three is a confident loss signal.
-const PresenceTimeout = 180 * time.Second
-
-// PresenceCheckInterval — how often the monitor wakes to scan for timeouts.
-// 30s gives 6× the resolution of the heartbeat interval — fast enough that the
-// upper bound on detection latency is PresenceTimeout + PresenceCheckInterval.
-const PresenceCheckInterval = 30 * time.Second
-
-// PublishCooldown — per-CID rate limit on publisher-side repair signals
-// (presence-loss → needs-replica, survey → new-blocks). 15 min prevents the
-// survey from re-publishing the same CID on every 5-minute cycle while the
-// network catches up. Independent of the receiver-side NeedsReplicaResponseCooldown
-// (60s) — receivers can still respond promptly to fresh signals from other peers.
-const PublishCooldown = 15 * time.Minute
-
-// shouldPublishRepairSignal returns true if the per-CID publish cooldown has
-// elapsed, atomically updating the timestamp as a side effect. Used by both
-// presence-loss publishing and survey publishing; one cooldown map covers both
-// because either signal serves the same purpose (provoke replica restoration).
-func (n *BlockNode) shouldPublishRepairSignal(cidStr string) bool {
-	if v, ok := n.publishCooldown.Load(cidStr); ok {
-		if last, ok := v.(time.Time); ok && time.Since(last) < PublishCooldown {
-			return false
-		}
-	}
-	n.publishCooldown.Store(cidStr, time.Now())
-	return true
-}
-
-// CooldownCleanupInterval — how often we sweep stale entries from both
-// cooldown maps. 1 hour gives plenty of headroom over both cooldown windows
-// (60s response, 15 min publish); entries older than this are guaranteed to
-// no longer suppress anything, so deleting them is purely memory hygiene.
-const CooldownCleanupInterval = 1 * time.Hour
-
-// startCooldownCleanup periodically walks both cooldown maps and removes
-// entries whose timestamps are older than the maximum cooldown window. The
-// maps are sync.Map (lock-free reads, atomic stores), so Range during cleanup
-// doesn't block hot-path Loads/Stores. Bounded growth: without this loop, the
-// maps accumulate one entry per unique CID ever signaled — fine for short-
-// lived nodes, problematic for nodes that have been up for months.
-func (n *BlockNode) startCooldownCleanup(ctx context.Context) {
-	ticker := time.NewTicker(CooldownCleanupInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			n.sweepCooldown(&n.needsReplicaCooldown, NeedsReplicaResponseCooldown)
-			n.sweepCooldown(&n.publishCooldown, PublishCooldown)
-		}
-	}
-}
-
-// sweepCooldown removes entries from m whose timestamp is older than 2× window
-// (entries can no longer suppress anything once past the window). Two passes
-// rather than collecting into a slice and deleting because sync.Map.Delete is
-// safe to call during Range.
-func (n *BlockNode) sweepCooldown(m *sync.Map, window time.Duration) {
-	cutoff := time.Now().Add(-2 * window)
-	removed := 0
-	m.Range(func(k, v interface{}) bool {
-		if t, ok := v.(time.Time); ok && t.Before(cutoff) {
-			m.Delete(k)
-			removed++
-		}
-		return true
-	})
-	if removed > 0 {
-		n.diagLog.Add("cooldown_sweep", map[string]interface{}{
-			"removed": removed,
-		})
-	}
-}
-
-// startPresenceLossMonitor wakes every PresenceCheckInterval and detects peers
-// whose last heartbeat is older than PresenceTimeout. For each lost peer, signals
-// needs-replica for the cached owner indexes (populated by the replication survey)
-// so XOR-close peers can re-replicate before the orchestrator audit would have
-// noticed. Removes the lost peer from presenceState so a re-joining peer
-// re-triggers catchup via the heartbeat receiver.
-//
-// Cache-empty case: if the survey hasn't yet populated ownerCids for a lost
-// peer (peer joined and died within one survey cycle), this monitor publishes
-// nothing for that peer — the next survey will detect the under-replication
-// via cidCount and signal it. This is the acceptable slow path.
-func (n *BlockNode) startPresenceLossMonitor(ctx context.Context) {
-	ticker := time.NewTicker(PresenceCheckInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			n.detectAndSignalPresenceLoss()
-		}
-	}
-}
-
-// detectAndSignalPresenceLoss is one pass of the presence-loss monitor.
-// Identifies timed-out peers, removes them from state under write lock,
-// then publishes needs-replica for each cached CID outside the lock to
-// avoid holding it across GossipSub publish latency.
-func (n *BlockNode) detectAndSignalPresenceLoss() {
-	cutoff := time.Now().Add(-PresenceTimeout)
-
-	type lostEntry struct {
-		peerID    string
-		ownerCids map[string]map[string]struct{}
-	}
-	var lost []lostEntry
-
-	n.presenceState.mu.Lock()
-	for peerID, p := range n.presenceState.peers {
-		if p.lastHeartbeat.Before(cutoff) {
-			lost = append(lost, lostEntry{
-				peerID:    peerID,
-				ownerCids: p.ownerCids,
-			})
-			delete(n.presenceState.peers, peerID)
-		}
-	}
-	n.presenceState.mu.Unlock()
-
-	for _, l := range lost {
-		cidCount := 0
-		for _, set := range l.ownerCids {
-			cidCount += len(set)
-		}
-		log.Printf("Presence: peer %s timed out — signaling needs-replica for %d cached CIDs",
-			cidShort(l.peerID), cidCount)
-		n.diagLog.Add("presence_loss_detected", map[string]interface{}{
-			"peer":     cidShort(l.peerID),
-			"cids":     cidCount,
-			"vmCount":  len(l.ownerCids),
-		})
-		for vmId, set := range l.ownerCids {
-			for cidStr := range set {
-				if !n.shouldPublishRepairSignal(cidStr) {
-					continue
-				}
-				n.publishNeedsReplica(cidStr, vmId, "presence_loss")
-			}
-		}
-	}
-}
-// join and leave — no polling, no orchestrator intervention needed.
-func (n *BlockNode) blockstorePeerCount() int {
-	return len(n.pubsub.ListPeers(GossipSubPresenceTopic))
-}
-
-func (n *BlockNode) isWithinXORThreshold(c cid.Cid, usagePct float64) bool {
-	peerHash := sha256.Sum256([]byte(n.host.ID()))
-	cidHash := sha256.Sum256(c.Bytes())
-	xorBytes := make([]byte, 32)
-	for i := range xorBytes {
-		xorBytes[i] = peerHash[i] ^ cidHash[i]
-	}
-	xorInt := new(big.Int).SetBytes(xorBytes)
-	maxInt := new(big.Int).Lsh(big.NewInt(1), 256)
-	xorFraction, _ := new(big.Float).Quo(
-		new(big.Float).SetInt(xorInt),
-		new(big.Float).SetInt(maxInt),
-	).Float64()
-
-	// Dynamic threshold: each node covers 1/N of the keyspace where
-	// N = self + live mesh peers. Self-healing — threshold widens
-	// automatically when peers leave, narrows when they join.
-	// Capacity scaling: emptier nodes accept a larger share (up to 3x base).
-	networkSize := n.blockstorePeerCount() + 1 // +1 for self
-	baseThreshold := 1.0 / float64(networkSize)
-	freePct := 1.0 - (usagePct / 100.0)
-	threshold := baseThreshold * (1.0 + 2.0*freePct)
-
-	// Solo or near-solo: accept everything — no other node to hold the block.
-	if threshold >= 1.0 {
-		return true
-	}
-	return xorFraction <= threshold
-}
-
-// ═══════════════════════════════════════════════════════════════════
-// LRU eviction
-// ═══════════════════════════════════════════════════════════════════
-
-func (n *BlockNode) touchBlock(cidStr string, size int64) {
-	n.accessMu.Lock()
-	defer n.accessMu.Unlock()
-	n.accessTimes[cidStr] = time.Now()
-	if size > 0 {
-		n.blockSizes[cidStr] = size
-	}
-}
-
-func (n *BlockNode) startGCLoop(ctx context.Context) {
-	ticker := time.NewTicker(5 * time.Minute)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			usedBytes, _ := n.usedBytes(ctx)
-			if float64(usedBytes)/float64(n.cfg.StorageBytes)*100 >= GCTriggerPercent {
-				freed, err := n.runGC(ctx)
-				if err != nil {
-					log.Printf("GC error: %v", err)
-				} else if freed > 0 {
-					log.Printf("GC freed %d bytes", freed)
-				}
-			}
-		}
-	}
-}
-
-func (n *BlockNode) runGC(ctx context.Context) (int64, error) {
-	n.accessMu.Lock()
-	type entry struct {
-		cid        string
-		lastAccess time.Time
-		size       int64
-	}
-	var entries []entry
-	for c, t := range n.accessTimes {
-		entries = append(entries, entry{c, t, n.blockSizes[c]})
-	}
-	usedBefore, _ := n.usedBytes(ctx)
-	usagePctBefore := float64(usedBefore) / float64(n.cfg.StorageBytes) * 100
-	n.accessMu.Unlock()
- 
-	// Build the CID → vmIds inverted index once for this GC pass. Both priority
-	// paths look up VM context per evicted block to attach to needs-replica
-	// announcements; doing this once at the top is O(total CIDs) instead of
-	// O(evicted × VMs).
-	cidOwners := n.buildCIDOwnerIndex()
-
-	var freed int64
-	var evicted int64
- 
-	// ── Priority 1: evict confirmed-remote blocks ─────────────────────────────
-	// Blocks in confirmed/*.cids have ≥N remote providers — they are safe to
-	// remove locally. Evicting them first frees space for blocks still scattering,
-	// turning the local blockstore into a true write-through cache.
-	confirmedSet := n.loadConfirmedCIDs()
-	if len(confirmedSet) > 0 {
-		for _, e := range entries {
-			if !confirmedSet[e.cid] {
-				continue
-			}
-			// Only evict if still above trigger threshold
-			usedBytes, _ := n.usedBytes(ctx)
-			if float64(usedBytes)/float64(n.cfg.StorageBytes)*100 < GCTriggerPercent {
-				break
-			}
-			c, err := cid.Decode(e.cid)
-			if err != nil {
-				continue
-			}
-			// Phase B: signal needs-replica BEFORE the delete so XOR-close peers
-			// have maximum time to absorb. One announcement per owning VM so
-			// downstream meta tracking stays consistent under cross-VM dedup
-			// (a single CID can belong to multiple tenant VMs). Empty owners
-			// slice (cross-VM dedup race) → publish with empty vmId.
-			owners := cidOwners[e.cid]
-			if len(owners) == 0 {
-				n.publishNeedsReplica(e.cid, "", "confirmed_evict")
-			} else {
-				for _, vmId := range owners {
-					n.publishNeedsReplica(e.cid, vmId, "confirmed_evict")
-				}
-			}
-			if err := n.bstore.DeleteBlock(ctx, c); err != nil {
-				continue
-			}
-			// Withdraw DHT provider record so peers don't route requests here
-			go func(c cid.Cid) {
-				wCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				_ = n.dht.Provide(wCtx, c, false)
-			}(c)
-			freed += e.size
-			evicted++
-			n.accessMu.Lock()
-			delete(n.accessTimes, e.cid)
-			delete(n.blockSizes, e.cid)
-			n.accessMu.Unlock()
-		}
-		if evicted > 0 {
-			n.diagLog.Add("gc_confirmed_evict", map[string]interface{}{
-				"blocks_evicted": evicted,
-				"bytes_freed":    freed,
-			})
-		}
-	}
- 
-	// ── Priority 2: LRU eviction (existing behaviour, fallback) ──────────────
-	// Re-sort remaining entries by last access time ascending (LRU first).
-	n.accessMu.Lock()
-	entries = entries[:0]
-	for c, t := range n.accessTimes {
-		entries = append(entries, entry{c, t, n.blockSizes[c]})
-	}
-	n.accessMu.Unlock()
- 
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].lastAccess.Before(entries[j].lastAccess)
-	})
- 
-	var lruEvicted int64
-	var lruFreed int64
-	for _, e := range entries {
-		usedBytes, _ := n.usedBytes(ctx)
-		if float64(usedBytes)/float64(n.cfg.StorageBytes)*100 < GCTriggerPercent {
-			break
-		}
-		c, err := cid.Decode(e.cid)
-		if err != nil {
-			continue
-		}
-		// Phase B: signal needs-replica BEFORE the delete, with one announcement
-		// per owning VM (see Priority 1 comment). Critical for LRU because LRU
-		// evicts UNCONFIRMED blocks — these may be the only or one of the few
-		// remaining copies, making the signal more important than the confirmed
-		// path (where ≥RF remote replicas already exist).
-		owners := cidOwners[e.cid]
-		if len(owners) == 0 {
-			n.publishNeedsReplica(e.cid, "", "lru_evict")
-		} else {
-			for _, vmId := range owners {
-				n.publishNeedsReplica(e.cid, vmId, "lru_evict")
-			}
-		}
-		if err := n.bstore.DeleteBlock(ctx, c); err != nil {
-			continue
-		}
-		// Withdraw DHT provider record so peers stop routing requests to us.
-		// Aligns with Priority 1's behaviour — the LRU path previously left
-		// stranded records until 24h TTL, causing FindProviders to return a
-		// peer that no longer has the block (a real provider-record lie that
-		// would defeat any audit). Phase B closes this gap.
-		go func(c cid.Cid) {
-			wCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			_ = n.dht.Provide(wCtx, c, false)
-		}(c)
-		lruFreed += e.size
-		lruEvicted++
-		n.accessMu.Lock()
-		delete(n.accessTimes, e.cid)
-		delete(n.blockSizes, e.cid)
-		n.accessMu.Unlock()
-	}
- 
-	totalEvicted := evicted + lruEvicted
-	freed += lruFreed
- 
-	if totalEvicted > 0 {
-		n.mu.Lock()
-		n.diag.GCRunCount++
-		n.diag.GCBlocksEvicted += totalEvicted
-		n.diag.GCBytesFreed += freed
-		n.mu.Unlock()
-		n.diagLog.Add("gc_run", map[string]interface{}{
-			"blocks_evicted":         totalEvicted,
-			"blocks_evicted_confirmed": evicted,
-			"blocks_evicted_lru":     lruEvicted,
-			"bytes_freed":            freed,
-			"usage_before":           fmt.Sprintf("%.1f%%", usagePctBefore),
-		})
-	}
-	return freed, nil
-}
-
-// loadConfirmedCIDs reads all confirmed/*.cids files and returns a set of CID
-// strings that have been confirmed as remotely replicated (≥N providers).
-func (n *BlockNode) loadConfirmedCIDs() map[string]bool {
-	confirmedDir := filepath.Join(StorageDir, ConfirmedSubdir)
-	entries, err := os.ReadDir(confirmedDir)
-	if err != nil {
-		return nil // confirmed/ dir doesn't exist yet — no priority eviction
-	}
-	set := make(map[string]bool)
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".cids") {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(confirmedDir, e.Name()))
-		if err != nil {
-			continue
-		}
-		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-			if line = strings.TrimSpace(line); line != "" {
-				set[line] = true
-			}
-		}
-	}
-	return set
-}
-
-// ═══════════════════════════════════════════════════════════════════
 // Storage stats
 // ═══════════════════════════════════════════════════════════════════
-
-func (n *BlockNode) usedBytes(ctx context.Context) (int64, error) {
-	n.accessMu.Lock()
-	defer n.accessMu.Unlock()
-	var total int64
-	for _, size := range n.blockSizes {
-		total += size
-	}
-	return total, nil
-}
 
 func (n *BlockNode) blockCount(ctx context.Context) (int, error) {
 	ch, err := n.bstore.AllKeysChan(ctx)
@@ -2557,113 +1060,8 @@ func (n *BlockNode) blockCount(ctx context.Context) (int, error) {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// LRU bootstrap from existing blocks
-// ═══════════════════════════════════════════════════════════════════
-
-func (n *BlockNode) loadExistingAccessTimes(ctx context.Context) {
-	ch, err := n.bstore.AllKeysChan(ctx)
-	if err != nil {
-		return
-	}
-	n.accessMu.Lock()
-	defer n.accessMu.Unlock()
-	for c := range ch {
-		cidStr := c.String()
-		if _, exists := n.accessTimes[cidStr]; !exists {
-			n.accessTimes[cidStr] = time.Now()
-			buf := new(bytes.Buffer)
-			_ = binary.Write(buf, binary.BigEndian, int64(len(c.Bytes())))
-			n.blockSizes[cidStr] = 1024
-		}
-	}
-}
-
-// ═══════════════════════════════════════════════════════════════════
 // Reannounce existing blocks on startup
 // ═══════════════════════════════════════════════════════════════════
-
-// startRetryLoop drains retryQueue every 60s (after a 30s startup delay for
-// DHT routing table warmup). Sequential processing is intentional: the first
-// retry performs the DHT FindProviders walk; subsequent retries in the same
-// batch hit the warm cache and resolve in milliseconds. Max 3 attempts per CID;
-// gives up with retry_give_up after that.
-func (n *BlockNode) startRetryLoop(ctx context.Context) {
-	const (
-		startupDelay = 30 * time.Second
-		tickInterval = 60 * time.Second
-		fetchTimeout = 60 * time.Second
-		maxAttempts  = 3
-	)
-	select {
-	case <-time.After(startupDelay):
-	case <-ctx.Done():
-		return
-	}
-	ticker := time.NewTicker(tickInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			pending := len(n.retryQueue)
-			for i := 0; i < pending; i++ {
-				var c cid.Cid
-				var got bool
-				select {
-				case c, got = <-n.retryQueue:
-				default:
-				}
-				if !got {
-					break
-				}
-				key := c.String()
-				raw, _ := n.retryAttempts.LoadOrStore(key, 0)
-				attempts := raw.(int)
-				if attempts >= maxAttempts {
-					n.retryAttempts.Delete(key)
-					n.diagLog.Add("retry_give_up", map[string]interface{}{"cid": cidShort(key)})
-					log.Printf("retry: giving up on %s after %d attempts", cidShort(key), maxAttempts)
-					continue
-				}
-				n.retryAttempts.Store(key, attempts+1)
-				n.diagLog.Add("retry_fetch", map[string]interface{}{"cid": cidShort(key), "attempt": attempts + 1})
-
-				fetchCtx, cancel := context.WithTimeout(ctx, fetchTimeout)
-				session := n.bsExch.NewSession(fetchCtx)
-				blk, err := session.GetBlock(fetchCtx, c)
-				cancel()
-
-				if err != nil {
-					n.diagLog.Add("retry_fetch_fail", map[string]interface{}{
-						"cid":     cidShort(key),
-						"attempt": attempts + 1,
-						"error":   err.Error(),
-					})
-					if attempts+1 < maxAttempts {
-						select {
-						case n.retryQueue <- c:
-						default:
-						}
-					}
-					continue
-				}
-
-				n.retryAttempts.Delete(key)
-				if putErr := n.bstore.Put(ctx, blk); putErr != nil {
-					continue
-				}
-				n.touchBlock(key, int64(len(blk.RawData())))
-				n.mu.Lock()
-				n.bitswapReceived++
-				n.mu.Unlock()
-				_ = n.dhtProvide(ctx, c)
-				n.diagLog.Add("dht_announce", map[string]interface{}{"cid": cidShort(key), "role": "retry_pull"})
-				log.Printf("retry: pulled %s on attempt %d", cidShort(key), attempts+1)
-			}
-		}
-	}
-}
 
 // reannounceExistingBlocks re-publishes DHT provider records for all locally
 // stored blocks after startup. Called after connectBootstrapPeers so the
@@ -2741,7 +1139,7 @@ func (n *BlockNode) reannouncePass(ctx context.Context) {
 // ═══════════════════════════════════════════════════════════════════
 
 func (n *BlockNode) loadExistingManifests(ctx context.Context) {
-	dagsDir := filepath.Join(StorageDir, DagsSubdir)
+	dagsDir := filepath.Join(n.cfg.StorageDir, DagsSubdir)
 	entries, err := os.ReadDir(dagsDir)
 	if err != nil {
 		return
@@ -2772,7 +1170,7 @@ func (n *BlockNode) saveManifest(m *ResourceManifest) error {
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(StorageDir, DagsSubdir, m.RootCid+".json")
+	path := filepath.Join(n.cfg.StorageDir, DagsSubdir, m.RootCid+".json")
 	return os.WriteFile(path, data, 0644)
 }
 
@@ -2865,6 +1263,9 @@ func (n *BlockNode) startHTTPServer(ctx context.Context) {
 		for {
 			time.Sleep(30 * time.Second)
 			resp, err := client.Get("http://" + addr + "/health")
+			if ctx.Err() != nil {
+				return
+			}
 			if err != nil {
 				log.Printf("WATCHDOG: self-health-check failed: %v — exiting", err)
 				os.Exit(1)
@@ -2884,14 +1285,14 @@ func (n *BlockNode) startHTTPServer(ctx context.Context) {
 
 // ── GET /version ──────────────────────────────────────────────────────────────
 func (n *BlockNode) handleVersion(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{"version": Version})
-	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"version": Version})
+}
 
 // ── GET /health ──────────────────────────────────────────────────────────────
 func (n *BlockNode) handleHealth(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	usedBytes, _ := n.usedBytes(ctx)
+	usedBytes := n.usedBytes()
 	count, _ := n.blockCount(ctx)
 	bsStat, _ := n.bsExch.Stat()
 	n.mu.RLock()
@@ -2900,7 +1301,7 @@ func (n *BlockNode) handleHealth(w http.ResponseWriter, r *http.Request) {
 	sent := bsStat.BlocksSent
 
 	peerID := n.host.ID().String()
-	if data, err := os.ReadFile(filepath.Join(StorageDir, PeerIDFile)); err == nil {
+	if data, err := os.ReadFile(filepath.Join(n.cfg.StorageDir, PeerIDFile)); err == nil {
 		peerID = strings.TrimSpace(string(data))
 	}
 
@@ -3006,44 +1407,6 @@ func (n *BlockNode) handleBlock(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (n *BlockNode) getBlock(w http.ResponseWriter, r *http.Request, c cid.Cid) {
-	ctx := r.Context()
-	blk, err := n.bstore.Get(ctx, c)
-	if err != nil {
-		fetchCtx, cancel := context.WithTimeout(ctx, BitswapTimeout)
-		defer cancel()
-		blk, err = n.bsExch.GetBlock(fetchCtx, c)
-		if err != nil {
-			http.Error(w, "block not found", http.StatusNotFound)
-			return
-		}
-		_ = n.bstore.Put(ctx, blk)
-		n.touchBlock(c.String(), int64(len(blk.RawData())))
-		n.mu.Lock()
-		n.bitswapReceived++
-		n.mu.Unlock()
-	} else {
-		n.touchBlock(c.String(), int64(len(blk.RawData())))
-	}
-	// Write to owner index if ?owner= is present. Covers ReconstructOverlayAsync
-	// on the receiving node: blocks fetched here land in the blockstore but were
-	// previously invisible to /owners/{vmId} and the pre-flight check.
-	if owner := r.URL.Query().Get("owner"); owner != "" {
-		go func(ownerID, cidStr string) {
-			ownerFile := filepath.Join(StorageDir, OwnersSubdir, ownerID+".cids")
-			f, err := os.OpenFile(ownerFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-			if err != nil {
-				return
-			}
-			defer f.Close()
-			fmt.Fprintln(f, cidStr)
-		}(owner, c.String())
-	}
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("X-Block-CID", c.String())
-	_, _ = w.Write(blk.RawData())
-}
-
 // ── POST /blocks/has ─────────────────────────────────────────────────────────
 // Accepts {"cids":[...]} and returns {"present":[...]} — the subset locally
 // stored. Used by the orchestrator's migration pre-flight to verify raw block
@@ -3083,10 +1446,7 @@ func (n *BlockNode) deleteBlock(w http.ResponseWriter, r *http.Request, c cid.Ci
 		http.Error(w, "delete failed", http.StatusInternalServerError)
 		return
 	}
-	n.accessMu.Lock()
-	delete(n.accessTimes, c.String())
-	delete(n.blockSizes, c.String())
-	n.accessMu.Unlock()
+	n.forgetBlock(c.String())
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -3097,12 +1457,11 @@ func (n *BlockNode) handleBlocks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	usedBytes, _ := n.usedBytes(ctx)
-	if float64(usedBytes)/float64(n.cfg.StorageBytes)*100 >= GCHardLimit {
+	if n.usedPercent() >= GCHardLimit {
 		http.Error(w, "storage full", http.StatusInsufficientStorage)
 		return
 	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, 64*1024*1024))
+	data, err := io.ReadAll(io.LimitReader(r.Body, MaxBlockBytes))
 	if err != nil {
 		http.Error(w, "read error", http.StatusBadRequest)
 		return
@@ -3118,74 +1477,16 @@ func (n *BlockNode) handleBlocks(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "block error", http.StatusInternalServerError)
 		return
 	}
-	if err := n.bstore.Put(ctx, blk); err != nil {
+	owner := r.URL.Query().Get("owner")
+	manifestVersion, _ := strconv.Atoi(r.URL.Query().Get("manifestVersion")) // 0 if absent
+	if err := n.keepBlock(ctx, blk, owner, manifestVersion); err != nil {
 		log.Printf("bstore.Put error: %v", err)
 		http.Error(w, fmt.Sprintf("store error: %v", err), http.StatusInternalServerError)
 		return
 	}
-	n.touchBlock(c.String(), int64(len(data)))
-
-	// Append CID to owner index if ?owner= query param is present.
-	owner := r.URL.Query().Get("owner")
-	if owner != "" {
-		go func(ownerID, cidStr string) {
-			ownerFile := filepath.Join(StorageDir, OwnersSubdir, ownerID+".cids")
-			f, err := os.OpenFile(ownerFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-			if err != nil {
-				log.Printf("owner index: failed to open %s: %v", ownerFile, err)
-				return
-			}
-			defer f.Close()
-			if _, err := fmt.Fprintln(f, cidStr); err != nil {
-				log.Printf("owner index: failed to write CID %s: %v", cidStr[:12], err)
-			}
-		}(owner, c.String())
-	}
-
-	// Announce to DHT (with diagnostics tracking).
-	// Bounded live announce. Acquire a slot or defer to the periodic reannouncer —
-	// under a seed burst the first liveAnnounceSem blocks announce live and the rest
-	// are healed by reannouncePass, instead of spawning a Provide storm that deadlines
-	// en masse and permanently drops provider records. dhtProvide retries with backoff.
-	select {
-	case liveAnnounceSem <- struct{}{}:
-		go func(c cid.Cid) {
-			defer func() { <-liveAnnounceSem }()
-			announceCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-			defer cancel()
-			announceErr := n.dhtProvide(announceCtx, c)
-			n.mu.Lock()
-			if announceErr != nil {
-				n.diag.DHTAnnounceFail++
-				n.diagLog.Add("dht_announce_fail", map[string]interface{}{
-					"cid":   cidShort(c.String()),
-					"error": announceErr.Error(),
-					"role":  "http_write",
-				})
-			} else {
-				n.diag.DHTAnnounceSuccess++
-				n.diag.LastAnnounceAt = time.Now()
-				n.diagLog.Add("dht_announce", map[string]interface{}{
-					"cid":  cidShort(c.String()),
-					"role": "http_write",
-				})
-			}
-			n.mu.Unlock()
-		}(c)
-	default:
-		n.diagLog.Add("dht_announce_deferred", map[string]interface{}{
-			"cid":  cidShort(c.String()),
-			"role": "http_write",
-		})
-	}
+	n.announceToDHT(c)
 
 	// Broadcast via GossipSub (with diagnostics tracking inside publishNewBlock)
-	manifestVersion := 0
-	if mv := r.URL.Query().Get("manifestVersion"); mv != "" {
-		if n, err := strconv.Atoi(mv); err == nil {
-			manifestVersion = n
-		}
-	}
 	go n.publishNewBlock(c, int64(len(data)), owner, manifestVersion)
 
 	w.Header().Set("Content-Type", "application/json")
@@ -3195,7 +1496,7 @@ func (n *BlockNode) handleBlocks(w http.ResponseWriter, r *http.Request) {
 // ── GET /stats ───────────────────────────────────────────────────────────────
 func (n *BlockNode) handleStats(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	usedBytes, _ := n.usedBytes(ctx)
+	usedBytes := n.usedBytes()
 	count, _ := n.blockCount(ctx)
 	bsStat, _ := n.bsExch.Stat()
 	n.mu.RLock()
@@ -3214,65 +1515,14 @@ func (n *BlockNode) handleStats(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// ── POST /confirmed/{vmId} ────────────────────────────────────────────────────
-// Receives confirmed CID list from NodeAgent (forwarded from orchestrator).
-// Writes to confirmed/{vmId}.cids — read by runGC() for priority eviction.
-func (n *BlockNode) handleConfirmed(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "POST only", http.StatusMethodNotAllowed)
-		return
-	}
-	vmId := strings.TrimPrefix(r.URL.Path, "/confirmed/")
-	vmId = strings.TrimSpace(vmId)
-	if vmId == "" {
-		http.Error(w, "missing vmId", http.StatusBadRequest)
-		return
-	}
- 
-	var req struct {
-		Cids []string `json:"cids"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid JSON", http.StatusBadRequest)
-		return
-	}
-	if len(req.Cids) == 0 {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
- 
-	confirmedFile := filepath.Join(StorageDir, ConfirmedSubdir, vmId+".cids")
-	f, err := os.OpenFile(confirmedFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-	if err != nil {
-		log.Printf("confirmed: failed to open %s: %v", confirmedFile, err)
-		http.Error(w, "write failed", http.StatusInternalServerError)
-		return
-	}
-	defer f.Close()
- 
-	for _, cid := range req.Cids {
-		if cid = strings.TrimSpace(cid); cid != "" {
-			fmt.Fprintln(f, cid)
-		}
-	}
- 
-	log.Printf("confirmed: wrote %d CIDs for VM %s", len(req.Cids), vmId)
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"success": true, "count": len(req.Cids)})
-}
-
 // ── POST /gc ─────────────────────────────────────────────────────────────────
 func (n *BlockNode) handleGC(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	freed, err := n.runGC(r.Context())
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	usedBytes, _ := n.usedBytes(r.Context())
+	freed := n.runGC(r.Context())
+	usedBytes := n.usedBytes()
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
 		"freedBytes":     freed,
@@ -3342,54 +1592,21 @@ func (n *BlockNode) handleManifests(w http.ResponseWriter, r *http.Request) {
 		// pulled via bitswap (remote/receiver nodes). These nodes never
 		// receive a POST /manifests call — they build their view locally
 		// from the owner index written during bitswap pulls.
-		ownersDir := filepath.Join(StorageDir, OwnersSubdir)
-		if entries, err := os.ReadDir(ownersDir); err == nil {
-			for _, e := range entries {
-				if e.IsDir() || !strings.HasSuffix(e.Name(), ".cids") {
-					continue
-				}
-				vmId := strings.TrimSuffix(e.Name(), ".cids")
-				if inManifests[vmId] {
-					continue // already have a richer manifest from POST /manifests
-				}
-				data, err := os.ReadFile(filepath.Join(ownersDir, e.Name()))
-				if err != nil {
-					continue
-				}
-				var cids []string
-				for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-					if line = strings.TrimSpace(line); line != "" {
-						cids = append(cids, line)
-					}
-				}
-				if len(cids) == 0 {
-					continue
-				}
-				info, _ := e.Info()
-				updatedAt := time.Now().UTC()
-				if info != nil {
-					updatedAt = info.ModTime().UTC()
-				}
-				// Read true manifest version from the version file written by
-				// handleManifests POST. Fall back to 0 if not yet received.
-				manifestVersion := 0
-				versionFile := filepath.Join(StorageDir, OwnersSubdir, vmId+".version")
-				if vdata, err := os.ReadFile(versionFile); err == nil {
-					if v, err := strconv.Atoi(strings.TrimSpace(string(vdata))); err == nil {
-						manifestVersion = v
-					}
-				}
-
-				list = append(list, &ResourceManifest{
-					ResourceType: ResourceTypeVMOverlay,
-					ResourceID:   vmId,
-					Version:      manifestVersion,
-					TotalBytes:   int64(len(cids)) * BlockSizeBytes,
-					ChunkCIDs:    cids[max(0, len(cids)-50):], // last 50 CIDs
-					RegisteredAt: updatedAt,
-					UpdatedAt:    updatedAt,
-				})
+		for _, vmId := range n.owners.vmIds() {
+			if inManifests[vmId] {
+				continue // already have a richer manifest from POST /manifests
 			}
+			cids := n.owners.list(vmId)
+			meta, _ := n.loadOwnerMeta(vmId)
+			list = append(list, &ResourceManifest{
+				ResourceType: ResourceTypeVMOverlay,
+				ResourceID:   vmId,
+				Version:      meta.ManifestVersion,
+				TotalBytes:   int64(len(cids)) * BlockSizeBytes,
+				ChunkCIDs:    cids[max(0, len(cids)-50):],
+				RegisteredAt: meta.LastUpdated,
+				UpdatedAt:    meta.LastUpdated,
+			})
 		}
 
 		sort.Slice(list, func(i, j int) bool {
@@ -3414,6 +1631,17 @@ func (n *BlockNode) handleManifests(w http.ResponseWriter, r *http.Request) {
 		if m.ResourceType == "" {
 			m.ResourceType = ResourceTypeUnknown
 		}
+		if m.ResourceType == ResourceTypeVMOverlay && m.ResourceID != "" && m.ReplicationFactor > 0 {
+			n.saveOwnerMeta(m.ResourceID, ownerMetadata{ReplicationFactor: m.ReplicationFactor,
+				ManifestVersion: m.Version, HostPeerID: n.host.ID().String()})
+			if m.AllBlocks {
+				n.setHosted(r.Context(), &m)
+			} else {
+				n.forgetHosted(m.ResourceID) // an earlier node agent was installed again
+			}
+		}
+		m.ChunkCIDs = m.ChunkCIDs[max(0, len(m.ChunkCIDs)-50):] // for the dashboard
+
 		now := time.Now().UTC()
 		n.manifestsMu.Lock()
 		if existing, ok := n.manifests[m.RootCid]; ok {
@@ -3431,7 +1659,7 @@ func (n *BlockNode) handleManifests(w http.ResponseWriter, r *http.Request) {
 			for k, v := range n.manifests {
 				if v.ResourceID == m.ResourceID && k != m.RootCid && v.Version < m.Version {
 					delete(n.manifests, k)
-					_ = os.Remove(filepath.Join(StorageDir, DagsSubdir, k+".json"))
+					_ = os.Remove(filepath.Join(n.cfg.StorageDir, DagsSubdir, k+".json"))
 				}
 			}
 		}
@@ -3439,16 +1667,6 @@ func (n *BlockNode) handleManifests(w http.ResponseWriter, r *http.Request) {
 
 		if err := n.saveManifest(&m); err != nil {
 			log.Printf("Warning: failed to persist manifest %s: %v", m.RootCid[:12], err)
-		}
-
-		// Version file removed — see handleNewBlockAnnouncement.
-
-		// Persist per-VM RF policy for VMOverlay manifests. saveOwnerMeta is a
-		// no-op when ReplicationFactor <= 0 (ephemeral or pre-Phase-A daemon),
-		// so this is safe to call unconditionally. Read by publishNewBlock and
-		// (Phase B+) by the survey/needs-replica handlers.
-		if m.ResourceType == ResourceTypeVMOverlay && m.ResourceID != "" {
-			n.saveOwnerMeta(m.ResourceID, m.ReplicationFactor, m.Version)
 		}
 
 		json.NewEncoder(w).Encode(map[string]any{
@@ -3484,132 +1702,6 @@ func (n *BlockNode) handleManifestByID(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(m)
 }
 
-// ── GET /owners ───────────────────────────────────────────────────────────────
-// Returns list of vmIds this node has owner index files for.
-// Called by joining peers to discover which VMs to catch up on.
-func (n *BlockNode) handleOwnerList(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "GET only", http.StatusMethodNotAllowed)
-		return
-	}
-	entries, err := os.ReadDir(filepath.Join(StorageDir, OwnersSubdir))
-	if err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"vmIds": []string{}})
-		return
-	}
-	vmIds := make([]string, 0, len(entries))
-	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".cids") {
-			vmIds = append(vmIds, strings.TrimSuffix(e.Name(), ".cids"))
-		}
-	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"vmIds": vmIds})
-}
-
-// ── GET|DELETE /owners/{vmId} ────────────────────────────────────────────────
-// GET    → returns all CIDs in the owner index (used by peer catchup)
-// DELETE → deletes all blocks owned by the VM
-func (n *BlockNode) handleOwnerOps(w http.ResponseWriter, r *http.Request) {
-	vmId := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/owners/"))
-	if vmId == "" {
-		http.Error(w, "missing vmId", http.StatusBadRequest)
-		return
-	}
-	ownerFile := filepath.Join(StorageDir, OwnersSubdir, vmId+".cids")
-	switch r.Method {
-	case http.MethodGet:
-		data, err := os.ReadFile(ownerFile)
-		if err != nil {
-			if os.IsNotExist(err) {
-				http.Error(w, "vmId not found", http.StatusNotFound)
-				return
-			}
-			http.Error(w, "read error", http.StatusInternalServerError)
-			return
-		}
-		var cids []string
-		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-			if line = strings.TrimSpace(line); line != "" {
-				cids = append(cids, line)
-			}
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"vmId": vmId, "cids": cids})
-	case http.MethodDelete:
-		if _, err := os.Stat(ownerFile); os.IsNotExist(err) {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		n.deleteOwnerBlocks(r.Context(), vmId)
-		w.WriteHeader(http.StatusNoContent)
-	default:
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-	}
-}
-
-// cidHasOtherOwners returns true if any owner file other than excludeOwner
-// contains the given CID string.
-func (n *BlockNode) cidHasOtherOwners(excludeOwner, cidStr string) (bool, error) {
-	ownersDir := filepath.Join(StorageDir, OwnersSubdir)
-	entries, err := os.ReadDir(ownersDir)
-	if err != nil {
-		return false, err
-	}
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".cids") {
-			continue
-		}
-		ownerID := strings.TrimSuffix(e.Name(), ".cids")
-		if ownerID == excludeOwner {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(ownersDir, e.Name()))
-		if err != nil {
-			continue
-		}
-		if strings.Contains(string(data), cidStr) {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-// buildCIDOwnerIndex reads every owner file once and returns the CID → vmIds
-// inverted mapping. Used by runGC to attach VM context to needs-replica
-// announcements without scanning owner files for each evicted block (the
-// naïve approach would be O(evicted × VMs); this is O(total CIDs across all
-// owner files)). Called once per GC pass.
-//
-// Memory: ~50 bytes per CID-owner pair. For 1000 VMs × 1000 CIDs/VM that's
-// ~50 MB; for typical deployments (10-100 VMs × 100-1000 CIDs/VM) it's a few
-// hundred KB to a few MB. Acceptable per-pass allocation.
-func (n *BlockNode) buildCIDOwnerIndex() map[string][]string {
-	result := make(map[string][]string)
-	ownersDir := filepath.Join(StorageDir, OwnersSubdir)
-	entries, err := os.ReadDir(ownersDir)
-	if err != nil {
-		return result
-	}
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".cids") {
-			continue
-		}
-		vmId := strings.TrimSuffix(e.Name(), ".cids")
-		data, err := os.ReadFile(filepath.Join(ownersDir, e.Name()))
-		if err != nil {
-			continue
-		}
-		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-			if line = strings.TrimSpace(line); line != "" {
-				result[line] = append(result[line], vmId)
-			}
-		}
-	}
-	return result
-}
-
 // ── GET /diagnostics ─────────────────────────────────────────────────────────
 // Full diagnostic snapshot: event log + aggregate counters + peer details.
 // Used by the dashboard's Export feature and for debugging replication issues.
@@ -3619,9 +1711,9 @@ func (n *BlockNode) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	diag := n.diag // value copy — avoids holding lock during JSON encode
 	bsStat, _ := n.bsExch.Stat()
 	n.mu.RLock()
+	diag := n.diag // value copy — avoids holding lock during JSON encode
 	recv := n.bitswapReceived
 	n.mu.RUnlock()
 	sent := bsStat.BlocksSent
@@ -3667,8 +1759,8 @@ func (n *BlockNode) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 			"rejected": diag.XORRejected,
 		},
 		"bitswap": map[string]interface{}{
-			"received":  recv,
-			"sent":      sent,
+			"received": recv,
+			"sent":     sent,
 		},
 		"gc": map[string]interface{}{
 			"runCount":      diag.GCRunCount,
