@@ -23,7 +23,11 @@ system-vms/
     cloud-init.yaml               # Cloud-init template for DHT VMs
   blockstore/
     src/                          # Go source → compiled blockstore-node binary
-      main.go
+      main.go                     # Start-up, HTTP API, announcements
+      placement.go                # Which store keeps a block
+      sync.go                     # Getting the blocks this store has to keep
+      owners.go                   # Which blocks belong to which VM, which are outdated
+      space.go                    # Room, and what may be deleted
       go.mod
       go.sum
     assets/
@@ -51,6 +55,7 @@ system-vms/
 .github/
   workflows/
     release-binaries.yml          # Builds and releases dht-node and blockstore-node
+    blockstore-tests.yml          # Tests the block store on every pull request
 ```
 
 **`src/`** — Go source compiled by CI into raw ELF binaries. Published to GitHub
