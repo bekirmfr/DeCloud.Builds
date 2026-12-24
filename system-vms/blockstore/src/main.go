@@ -1110,16 +1110,12 @@ func (n *BlockNode) dhtProvide(ctx context.Context, c cid.Cid) error {
 // Storage stats
 // ═══════════════════════════════════════════════════════════════════
 
-func (n *BlockNode) blockCount(ctx context.Context) (int, error) {
-	ch, err := n.bstore.AllKeysChan(ctx)
-	if err != nil {
-		return 0, err
-	}
-	count := 0
-	for range ch {
-		count++
-	}
-	return count, nil
+// blockCount doesn't look at the disk: /health must answer while the disk is slow, or this
+// program and then its VM are taken for dead.
+func (n *BlockNode) blockCount() int {
+	n.accessMu.Lock()
+	defer n.accessMu.Unlock()
+	return len(n.blockSizes)
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1362,19 +1358,13 @@ func (n *BlockNode) handleVersion(w http.ResponseWriter, r *http.Request) {
 
 // ── GET /health ──────────────────────────────────────────────────────────────
 func (n *BlockNode) handleHealth(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
 	usedBytes := n.usedBytes()
-	count, _ := n.blockCount(ctx)
+	count := n.blockCount()
 	bsStat, _ := n.bsExch.Stat()
 	n.mu.RLock()
 	recv := n.bitswapReceived
 	n.mu.RUnlock()
 	sent := bsStat.BlocksSent
-
-	peerID := n.host.ID().String()
-	if data, err := os.ReadFile(filepath.Join(n.cfg.StorageDir, PeerIDFile)); err == nil {
-		peerID = strings.TrimSpace(string(data))
-	}
 
 	n.manifestsMu.RLock()
 	manifestCount := len(n.manifests)
@@ -1383,7 +1373,7 @@ func (n *BlockNode) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
 		"status":          "ok",
-		"peerId":          peerID,
+		"peerId":          n.host.ID().String(),
 		"connectedPeers":  len(n.host.Network().Peers()),
 		"capacityBytes":   n.cfg.StorageBytes,
 		"usedBytes":       usedBytes,
@@ -1566,9 +1556,8 @@ func (n *BlockNode) handleBlocks(w http.ResponseWriter, r *http.Request) {
 
 // ── GET /stats ───────────────────────────────────────────────────────────────
 func (n *BlockNode) handleStats(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
 	usedBytes := n.usedBytes()
-	count, _ := n.blockCount(ctx)
+	count := n.blockCount()
 	bsStat, _ := n.bsExch.Stat()
 	n.mu.RLock()
 	recv := n.bitswapReceived
