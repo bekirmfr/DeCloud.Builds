@@ -13,6 +13,7 @@ import (
 
 	"context"
 
+	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
 	"github.com/multiformats/go-multihash"
 )
@@ -20,6 +21,8 @@ import (
 func TestMain(m *testing.M) {
 	HeartbeatInterval = time.Second
 	SyncInterval = 2 * time.Second
+	connsPerAddress = 100
+	guestListPause = 300 * time.Millisecond
 	if os.Getenv("BLOCKSTORE_TEST_LOG") == "" {
 		log.SetOutput(io.Discard)
 	}
@@ -118,6 +121,14 @@ func TestOutdatedBlocks(t *testing.T) {
 	}
 }
 
+func fetchURL(url string, c cid.Cid, stall time.Duration) (blocks.Block, error) {
+	data, err := askPeer(context.Background(), http.DefaultClient, http.MethodGet, url, nil, stall)
+	if err != nil {
+		return nil, err
+	}
+	return checkedBlock(data, c)
+}
+
 func TestDownload(t *testing.T) {
 	data := make([]byte, 10*PieceBytes)
 	const stall = 300 * time.Millisecond
@@ -137,7 +148,7 @@ func TestDownload(t *testing.T) {
 				w.(http.Flusher).Flush()
 			}
 		})
-		if _, err := httpFetch(context.Background(), url, cidOf(data), stall); err != nil {
+		if _, err := fetchURL(url, cidOf(data), stall); err != nil {
 			t.Error(err)
 		}
 	})
@@ -148,13 +159,13 @@ func TestDownload(t *testing.T) {
 			<-r.Context().Done()
 		})
 		start := time.Now()
-		if _, err := httpFetch(context.Background(), url, cidOf(data), stall); err == nil || time.Since(start) > 5*stall {
+		if _, err := fetchURL(url, cidOf(data), stall); err == nil || time.Since(start) > 5*stall {
 			t.Errorf("err %v after %v", err, time.Since(start))
 		}
 	})
 	t.Run("wrong content", func(t *testing.T) {
 		url := serve(func(w http.ResponseWriter, r *http.Request) { writeSlowly(w, data) })
-		if _, err := httpFetch(context.Background(), url, cidOf([]byte("other")), stall); err == nil {
+		if _, err := fetchURL(url, cidOf([]byte("other")), stall); err == nil {
 			t.Error("accepted")
 		}
 	})

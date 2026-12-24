@@ -142,14 +142,14 @@ func (n *BlockNode) runGC(ctx context.Context) (freed int64) {
 	holds := make(map[string]map[string]struct{})
 	for _, s := range stores {
 		holds[s.id] = make(map[string]struct{})
-		for cids := ask[s.id]; s.apiURL != "" && len(cids) > 0; {
+		for cids := ask[s.id]; len(cids) > 0; {
 			k := min(len(cids), 1000) // small enough for the read timeout of a slow store
 			body, _ := json.Marshal(map[string]any{"cids": cids[:k]})
 			cids = cids[k:]
 			var answer struct {
 				Present []string `json:"present"`
 			}
-			data, err := askPeer(ctx, http.MethodPost, s.apiURL+"/blocks/has", body, StallTimeout)
+			data, err := n.askStore(ctx, http.MethodPost, s.id, "/blocks/has", body)
 			if err != nil || json.Unmarshal(data, &answer) != nil {
 				break
 			}

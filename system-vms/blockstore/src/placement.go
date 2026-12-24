@@ -11,6 +11,7 @@ import (
 	"github.com/ipfs/go-cid"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/multiformats/go-multiaddr"
 )
 
 // ═══════════════════════════════════════════════════════════════════
@@ -24,17 +25,16 @@ var HeartbeatInterval = 60 * time.Second
 // presenceHeartbeat is published on the presence topic by every block store.
 type presenceHeartbeat struct {
 	PeerID string `json:"peerId"`
-	APIURL string `json:"apiUrl"`
+	Addr   string `json:"addr"`           // where its libp2p port can be reached
 	Full   bool   `json:"full,omitempty"` // takes no blocks of other nodes' VMs now
 }
 
 // store is one live block store, as this one knows it.
 type store struct {
-	id     string
-	key    [32]byte // place on the hash ring
-	apiURL string   // empty until its first heartbeat
-	full   bool
-	seen   time.Time
+	id   string
+	key  [32]byte // place on the hash ring
+	full bool
+	seen time.Time
 }
 
 func storeKey(id string) [32]byte {
@@ -71,7 +71,7 @@ func (n *BlockNode) sendHeartbeats(ctx context.Context, topic *pubsub.Topic) {
 		wait = HeartbeatInterval
 		hb, _ := json.Marshal(presenceHeartbeat{
 			PeerID: n.host.ID().String(),
-			APIURL: fmt.Sprintf("http://%s:%d", n.cfg.AdvertiseIP, n.cfg.APIPort),
+			Addr:   fmt.Sprintf("/ip4/%s/tcp/%d", n.cfg.AdvertiseIP, n.cfg.ListenPort),
 			Full:   n.isFull(),
 		})
 		_ = topic.Publish(ctx, hb)
@@ -90,15 +90,21 @@ func (n *BlockNode) receiveHeartbeats(ctx context.Context, sub *pubsub.Subscript
 		var hb presenceHeartbeat
 		// GetFrom is the signed sender: nobody can speak for another store.
 		if msg.ReceivedFrom == n.host.ID() || json.Unmarshal(msg.Data, &hb) != nil ||
-			hb.APIURL == "" || hb.PeerID != msg.GetFrom().String() {
+			hb.PeerID != msg.GetFrom().String() {
 			continue
 		}
+		addr, err := multiaddr.NewMultiaddr(hb.Addr)
+		if err != nil {
+			continue
+		}
+		// For a store this one has no connection with yet.
+		n.host.Peerstore().AddAddr(msg.GetFrom(), addr, 3*HeartbeatInterval)
 		n.storesMu.Lock()
-		old, known := n.stores[hb.PeerID]
-		n.stores[hb.PeerID] = store{id: hb.PeerID, key: storeKey(hb.PeerID), apiURL: hb.APIURL, full: hb.Full, seen: time.Now()}
+		_, known := n.stores[hb.PeerID]
+		n.stores[hb.PeerID] = store{id: hb.PeerID, key: storeKey(hb.PeerID), full: hb.Full, seen: time.Now()}
 		n.storesMu.Unlock()
-		if !known || old.apiURL != hb.APIURL {
-			log.Printf("Block store %s at %s joined", cidShort(hb.PeerID), hb.APIURL)
+		if !known {
+			log.Printf("Block store %s at %s joined", cidShort(hb.PeerID), hb.Addr)
 			n.requestSync()
 		}
 	}

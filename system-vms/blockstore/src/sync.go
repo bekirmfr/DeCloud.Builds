@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"net/url"
 	"sync"
@@ -36,7 +35,7 @@ const (
 	PieceBytes   = 16 * 1024
 )
 
-// fetchJob is a block to get. Sources are API addresses, the likeliest first.
+// fetchJob is a block to get. Sources are peer ids of stores, the likeliest first.
 type fetchJob struct {
 	c       cid.Cid
 	vmId    string
@@ -155,7 +154,7 @@ func (n *BlockNode) fetchBlock(ctx context.Context, j fetchJob) {
 // those answers, but gives up on a slow line: its sender allows a 1 MB block about 86 s.
 func (n *BlockNode) download(ctx context.Context, j fetchJob) (blocks.Block, error) {
 	for _, src := range j.sources {
-		blk, err := httpFetch(ctx, src, j.c, StallTimeout)
+		blk, err := n.fetchFrom(ctx, src, j.c)
 		if err == nil {
 			return blk, nil
 		}
@@ -167,16 +166,9 @@ func (n *BlockNode) download(ctx context.Context, j fetchJob) (blocks.Block, err
 	return n.bsExch.NewSession(ctx).GetBlock(ctx, j.c)
 }
 
-// peerHTTP talks to other block stores. No overall timeout: see StallTimeout.
-var peerHTTP = &http.Client{Transport: &http.Transport{
-	DialContext:         (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
-	MaxIdleConnsPerHost: GossipSubFetchWorkers,
-	IdleConnTimeout:     90 * time.Second,
-}}
-
 // askPeer sends a request to another block store and returns the answer. It takes as long
 // as it needs, but ends when nothing arrives for `stall`.
-func askPeer(ctx context.Context, method, url string, body []byte, stall time.Duration) ([]byte, error) {
+func askPeer(ctx context.Context, client *http.Client, method, url string, body []byte, stall time.Duration) ([]byte, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	watchdog := time.AfterFunc(stall, cancel)
@@ -186,7 +178,7 @@ func askPeer(ctx context.Context, method, url string, body []byte, stall time.Du
 	if err != nil {
 		return nil, err
 	}
-	resp, err := peerHTTP.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -224,20 +216,28 @@ func writeSlowly(w http.ResponseWriter, data []byte) {
 	}
 }
 
-func getJSON(ctx context.Context, url string, into any) error {
-	data, err := askPeer(ctx, http.MethodGet, url, nil, StallTimeout)
+func (n *BlockNode) askStore(ctx context.Context, method, id, path string, body []byte) ([]byte, error) {
+	return askPeer(ctx, n.storeHTTP, method, "http://"+id+path, body, StallTimeout)
+}
+
+func (n *BlockNode) getJSON(ctx context.Context, id, path string, into any) error {
+	data, err := n.askStore(ctx, http.MethodGet, id, path, nil)
 	if err != nil {
 		return err
 	}
 	return json.Unmarshal(data, into)
 }
 
-// httpFetch downloads a block and checks its content against its id.
-func httpFetch(ctx context.Context, apiURL string, c cid.Cid, stall time.Duration) (blocks.Block, error) {
-	data, err := askPeer(ctx, http.MethodGet, apiURL+"/blocks/"+c.String()+"?local=1", nil, stall)
+// fetchFrom downloads a block from a store and checks its content against its id.
+func (n *BlockNode) fetchFrom(ctx context.Context, id string, c cid.Cid) (blocks.Block, error) {
+	data, err := n.askStore(ctx, http.MethodGet, id, "/blocks/"+c.String(), nil)
 	if err != nil {
 		return nil, err
 	}
+	return checkedBlock(data, c)
+}
+
+func checkedBlock(data []byte, c cid.Cid) (blocks.Block, error) {
 	got, err := c.Prefix().Sum(data)
 	if err != nil {
 		return nil, err
@@ -249,13 +249,12 @@ func httpFetch(ctx context.Context, apiURL string, c cid.Cid, stall time.Duratio
 }
 
 // ── GET /blocks/{cid} ────────────────────────────────────────────────────────
-// ?local=1  only from this store's own disk (another store asks)
-// ?owner=   also list the block under that VM (a rebuild on this node asks)
-func (n *BlockNode) getBlock(w http.ResponseWriter, r *http.Request, c cid.Cid) {
+// local  only from this store's own disk (another store asks)
+// owner  also list the block under that VM (a rebuild on this node asks)
+func (n *BlockNode) getBlock(w http.ResponseWriter, r *http.Request, c cid.Cid, owner string, local bool) {
 	ctx := r.Context()
-	owner := r.URL.Query().Get("owner")
 	blk, err := n.bstore.Get(ctx, c)
-	if err != nil && r.URL.Query().Get("local") == "" {
+	if err != nil && !local {
 		fetchCtx, cancel := context.WithTimeout(ctx, BitswapTimeout)
 		defer cancel()
 		if blk, err = n.bsExch.GetBlock(fetchCtx, c); err == nil {
@@ -302,8 +301,8 @@ func (n *BlockNode) handleNewBlockAnnouncement(ann NewBlockAnnouncement) {
 	}
 	job := fetchJob{c: c, vmId: ann.VMId}
 	for _, s := range stores {
-		if s.id == ann.SourcePeerID && s.apiURL != "" {
-			job.sources = []string{s.apiURL}
+		if s.id == ann.SourcePeerID {
+			job.sources = []string{s.id}
 		}
 	}
 	n.fetches.add(job)
@@ -343,7 +342,7 @@ func (n *BlockNode) syncAll(ctx context.Context) {
 		var list struct {
 			VMIds []string `json:"vmIds"`
 		}
-		if s.apiURL == "" || getJSON(ctx, s.apiURL+"/owners", &list) != nil {
+		if n.getJSON(ctx, s.id, "/owners", &list) != nil {
 			return
 		}
 		mu.Lock()
@@ -361,7 +360,7 @@ func (n *BlockNode) syncAll(ctx context.Context) {
 		answers := make(map[string]ownerAnswer, len(known))
 		forEach(known, func(s store) {
 			var a ownerAnswer
-			if getJSON(ctx, s.apiURL+"/owners/"+url.PathEscape(vmId), &a) == nil {
+			if n.getJSON(ctx, s.id, "/owners/"+url.PathEscape(vmId), &a) == nil {
 				mu.Lock()
 				answers[s.id] = a
 				mu.Unlock()
@@ -428,7 +427,7 @@ func (n *BlockNode) syncVM(ctx context.Context, vmId string, stores []store, ans
 	}
 	copies := max(meta.ReplicationFactor, 1)
 
-	holding := make(map[string][]string) // block → API addresses of the stores that have it
+	holding := make(map[string][]string) // block → stores that have it
 	copied := make(map[string]int)       // block → copies outside the VM's own node
 	for _, s := range stores {
 		a, ok := answers[s.id]
@@ -437,10 +436,10 @@ func (n *BlockNode) syncVM(ctx context.Context, vmId string, stores []store, ans
 		}
 		for _, c := range a.CIDs {
 			if s.id == meta.HostPeerID { // most likely to have it, so first
-				holding[c] = append([]string{s.apiURL}, holding[c]...)
+				holding[c] = append([]string{s.id}, holding[c]...)
 				continue
 			}
-			holding[c] = append(holding[c], s.apiURL)
+			holding[c] = append(holding[c], s.id)
 			copied[c]++
 		}
 	}

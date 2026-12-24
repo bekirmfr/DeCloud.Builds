@@ -469,23 +469,27 @@ func (n *BlockNode) handleOwnerOps(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		meta, _ := n.loadOwnerMeta(vmId)
-		answer, hosting := n.hostedAnswer(vmId)
-		if !hosting {
-			answer = ownerAnswer{VMId: vmId, CIDs: n.owners.list(vmId), Version: meta.ManifestVersion, HostPeerID: meta.HostPeerID}
-			if len(answer.CIDs) == 0 {
-				http.Error(w, "vmId not found", http.StatusNotFound)
-				return
-			}
-		}
-		answer.ReplicationFactor = meta.ReplicationFactor
-		data, _ := json.Marshal(answer)
-		w.Header().Set("Content-Type", "application/json")
-		writeSlowly(w, data)
+		n.getOwner(w, vmId)
 	case http.MethodDelete:
 		n.deleteOwnerBlocks(r.Context(), vmId)
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+func (n *BlockNode) getOwner(w http.ResponseWriter, vmId string) {
+	meta, _ := n.loadOwnerMeta(vmId)
+	answer, hosting := n.hostedAnswer(vmId)
+	if !hosting {
+		answer = ownerAnswer{VMId: vmId, CIDs: n.owners.list(vmId), Version: meta.ManifestVersion, HostPeerID: meta.HostPeerID}
+		if len(answer.CIDs) == 0 {
+			http.Error(w, "vmId not found", http.StatusNotFound)
+			return
+		}
+	}
+	answer.ReplicationFactor = meta.ReplicationFactor
+	data, _ := json.Marshal(answer)
+	w.Header().Set("Content-Type", "application/json")
+	writeSlowly(w, data)
 }

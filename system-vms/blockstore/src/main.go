@@ -11,6 +11,7 @@
 //
 // main.go       start-up, HTTP API, announcements
 // placement.go  which stores are alive, and which of them keeps a block
+// peers.go      who may do what, and how stores talk to each other
 // sync.go       getting the blocks this store has to keep
 // owners.go     which blocks belong to which VM, and which are outdated
 // space.go      how much room there is, and what may be deleted
@@ -388,6 +389,9 @@ type BlockNode struct {
 	hostedMu sync.Mutex
 	hosted   map[string]*hostedVM // VMs on this node
 
+	guests    *guestList
+	storeHTTP *http.Client // talks to other stores, see peers.go
+
 	storesMu sync.Mutex
 	stores   map[string]store // other block stores, by peer id
 
@@ -441,11 +445,12 @@ func main() {
 	}
 	// Resolve auth token from NodeAgent obligation state.
 	// Intentionally not injected as an env var label — fetched at runtime like the storage quota.
-	if token, err := fetchAuthTokenFromNodeAgent(); err == nil && token != "" {
-		cfg.AuthToken = token
-	} else if err != nil {
-		log.Printf("NodeAgent auth token unavailable (%v) — orchestrator join will fail auth", err)
+	// Without it nobody could be let in; systemd starts the program again.
+	token, err := fetchAuthTokenFromNodeAgent()
+	if err != nil {
+		log.Fatalf("NodeAgent auth token unavailable: %v", err)
 	}
+	cfg.AuthToken = token
 
 	log.Printf("Config: listenPort=%d apiPort=%d storageBytes=%d nodeID=%s vmID=%s",
 		cfg.ListenPort, cfg.APIPort, cfg.StorageBytes, cfg.NodeID, cfg.VMID)
@@ -482,6 +487,10 @@ func (n *BlockNode) start(ctx context.Context) error {
 		return fmt.Errorf("read the blocks on disk: %w", err)
 	}
 	n.loadExistingManifests(ctx)
+	go n.guests.keepFresh(ctx, n.host)
+	if err := n.serveStores(ctx); err != nil {
+		return fmt.Errorf("serve other stores: %w", err)
+	}
 	n.connectBootstrapPeers(ctx)
 	go n.reannounceExistingBlocks(ctx)
 
@@ -558,10 +567,17 @@ func setup(ctx context.Context, cfg Config) (*BlockNode, error) {
 		}
 	}
 
+	guests := newGuestList(cfg)
+	resources, err := roomForGuests()
+	if err != nil {
+		return nil, fmt.Errorf("libp2p limits: %w", err)
+	}
 	listenAddr := fmt.Sprintf("/ip4/0.0.0.0/tcp/%d", cfg.ListenPort)
 	opts := []libp2p.Option{
 		libp2p.ListenAddrStrings(listenAddr),
 		libp2p.Identity(priv),
+		libp2p.ConnectionGater(guests),
+		libp2p.ResourceManager(resources),
 	}
 
 	if cfg.AdvertiseIP != "" {
@@ -600,7 +616,7 @@ func setup(ctx context.Context, cfg Config) (*BlockNode, error) {
 	bsNet := bsnetwork.NewFromIpfsHost(h, kadDHT)
 	bsExch := bitswap.New(ctx, bsNet, bs)
 
-	ps, err := pubsub.NewGossipSub(ctx, h)
+	ps, err := pubsub.NewGossipSub(ctx, h, pubsub.WithDefaultValidator(guests.validGossip, pubsub.WithValidatorInline(true)))
 	if err != nil {
 		return nil, fmt.Errorf("create pubsub: %w", err)
 	}
@@ -619,6 +635,8 @@ func setup(ctx context.Context, cfg Config) (*BlockNode, error) {
 		owners:       loadOwnerIndex(filepath.Join(cfg.StorageDir, OwnersSubdir)),
 		hosted:       loadHosted(filepath.Join(cfg.StorageDir, OwnersSubdir)),
 		stores:       make(map[string]store),
+		guests:       guests,
+		storeHTTP:    storeClient(h),
 		fetches:      newFetchQueue(),
 		syncRequests: make(chan struct{}, 1),
 		diagLog:      newDiagLog(diagLogCap),
@@ -1220,6 +1238,15 @@ func parseMemInfoValue(line string) int64 {
 // HTTP API
 // ═══════════════════════════════════════════════════════════════════
 
+func newHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:      handler,
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 60 * time.Second,
+		IdleTimeout:  120 * time.Second,
+	}
+}
+
 func (n *BlockNode) startHTTPServer(ctx context.Context) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/version", n.handleVersion)
@@ -1239,16 +1266,11 @@ func (n *BlockNode) startHTTPServer(ctx context.Context) {
 	mux.HandleFunc("/confirmed/", n.handleConfirmed)
 
 	// Bind to all interfaces so the NodeAgent host can reach the API
-	// via the virbr0 bridge (192.168.122.x). The API port is not
-	// exposed via nginx and is not publicly reachable.
+	// via the virbr0 bridge (192.168.122.x). Customer VMs and the private
+	// network reach it too: guard decides who may do what.
 	addr := fmt.Sprintf("0.0.0.0:%d", n.cfg.APIPort)
-	srv := &http.Server{
-		Addr:         addr,
-		Handler:      mux,
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 60 * time.Second,
-		IdleTimeout:  120 * time.Second,
-	}
+	srv := newHTTPServer(n.guard(mux))
+	srv.Addr = addr
 	go func() {
 		log.Printf("HTTP API listening on %s", addr)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -1401,7 +1423,7 @@ func (n *BlockNode) handleBlock(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		n.getBlock(w, r, c)
+		n.getBlock(w, r, c, r.URL.Query().Get("owner"), false)
 	case http.MethodDelete:
 		n.deleteBlock(w, r, c)
 	default:
