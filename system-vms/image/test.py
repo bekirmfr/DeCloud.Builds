@@ -29,7 +29,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-MEMORY_MB = 128  # what each system VM gets
+MEMORY_MB = 128  # what the DHT and relay VMs get
+STORE_MEMORY_MB = 192
 MIN_AVAILABLE_MB = 40  # must be left once the program runs
 KVM = os.access("/dev/kvm", os.R_OK | os.W_OK)
 START_TIMEOUT = 180  # without KVM, or on a slow disk
@@ -60,7 +61,8 @@ DHT = """
   DHT_LISTEN_PORT=4001
   DHT_API_PORT=5080
   DHT_DATA_DIR=/var/lib/decloud-dht
-  DECLOUD_STANDALONE=1"""
+  DECLOUD_STANDALONE=1
+  GOMEMLIMIT=64MiB"""
 RELAY = f"""
   RELAY_DATA_DIR=/var/lib/decloud-relay
   RELAY_CAPACITY=50
@@ -69,7 +71,8 @@ RELAY = f"""
   ORCHESTRATOR_URL=http://10.0.2.2:5100
   ORCHESTRATOR_IP=10.0.2.2
   ORCHESTRATOR_PORT=51821
-  ORCHESTRATOR_PUBLIC_KEY={key()}"""
+  ORCHESTRATOR_PUBLIC_KEY={key()}
+  GOMEMLIMIT=64MiB"""
 
 
 STORE = f"""
@@ -80,7 +83,8 @@ STORE = f"""
   BLOCKSTORE_VM_ID=vm
   ORCHESTRATOR_URL=http://192.0.2.1
   DECLOUD_VM_NAME=store-1
-  DECLOUD_STANDALONE=1"""
+  DECLOUD_STANDALONE=1
+  GOMEMLIMIT=96MiB"""
 
 
 class NodeAgent(BaseHTTPRequestHandler):
@@ -113,7 +117,7 @@ def free_port() -> int:
 
 class Vm:
     def __init__(self, folder: pathlib.Path, name: str, image: str, program: str, sha256: str, env: str,
-                 data: pathlib.Path | None = None, slow: str = ""):
+                 memory: int = MEMORY_MB, data: pathlib.Path | None = None, slow: str = ""):
         self.log = folder / f"{name}.log"
         self.log.touch()
         disk, seed, self.agent_path = folder / f"{name}.qcow2", folder / f"{name}.iso", folder / f"{name}.sock"
@@ -129,7 +133,6 @@ decloud_env: |
   PROGRAM_SHA256={sha256}{env}
   DECLOUD_NODE_ID=node
   DECLOUD_VM_ID=vm
-  GOMEMLIMIT=64MiB
   NOT_RUN=a b $(touch /run/injected) `touch /run/injected` ; touch /run/injected
 
 packages:
@@ -137,7 +140,7 @@ packages:
 """)
         subprocess.run(["genisoimage", "-quiet", "-output", seed, "-volid", "cidata", "-joliet", "-rock",
                         settings / "user-data", settings / "meta-data"], check=True)
-        self.data = data
+        self.memory = memory
         data_disk = [
             "-device", "pcie-root-port,id=r5,chassis=5",
             "-drive", f"file={data},if=none,id=data,format={data.suffix[1:]}{slow}",
@@ -146,7 +149,7 @@ packages:
         self.port = free_port()
         accel = ["-accel", "kvm", "-cpu", "host"] if KVM else ["-accel", "tcg", "-cpu", "max"]
         self.command = [
-            "qemu-system-x86_64", "-machine", "q35", *accel, "-smp", "1", "-m", str(MEMORY_MB),
+            "qemu-system-x86_64", "-machine", "q35", *accel, "-smp", "1", "-m", str(memory),
             "-device", "pcie-root-port,id=r1,chassis=1", "-device", "pcie-root-port,id=r2,chassis=2",
             "-device", "pcie-root-port,id=r3,chassis=3", "-device", "pcie-root-port,id=r4,chassis=4",
             "-drive", f"file={disk},if=none,id=disk,format=qcow2{slow}",
@@ -236,7 +239,7 @@ def wait_until_healthy(vm: Vm, port: int):
 
 def check_memory(vm: Vm, when: str):
     available = int(vm.sh("awk '/MemAvailable/ {print int($2 / 1024)}' /proc/meminfo")[1])
-    ok(available >= MIN_AVAILABLE_MB, f"{when}: {available} of {MEMORY_MB} MB left (at least {MIN_AVAILABLE_MB})")
+    ok(available >= MIN_AVAILABLE_MB, f"{when}: {available} of {vm.memory} MB left (at least {MIN_AVAILABLE_MB})")
 
 
 def check_confined(vm: Vm, data: str):
@@ -392,7 +395,7 @@ def test_blockstore(folder: pathlib.Path, image: str, sha256: str):
     def start(name: str, data: pathlib.Path | None, slow: str = "") -> Vm:
         if vms:
             vms[-1].stop()
-        vms.append(Vm(folder, name, image, "/blockstore", sha256, STORE, data, slow))
+        vms.append(Vm(folder, name, image, "/blockstore", sha256, STORE, STORE_MEMORY_MB, data, slow))
         return vms[-1]
 
     def copy(name: str) -> pathlib.Path:
