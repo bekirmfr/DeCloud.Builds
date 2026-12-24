@@ -10,8 +10,11 @@
 #   dht-node-arm64
 #   blockstore-node-amd64
 #   blockstore-node-arm64
+#   relay-node-amd64
+#   relay-node-arm64
 #   dht-node-{amd64,arm64}.sha256      Per-binary SHA256 sidecar (convenience)
 #   blockstore-node-{amd64,arm64}.sha256
+#   relay-node-{amd64,arm64}.sha256
 #   manifest.json                      All artifact SHA256 + sizes + URLs
 #   manifest.json.sig                  Cosign keyless signature (Sigstore)
 #   manifest.json.pem                  Cosign signing certificate
@@ -202,11 +205,71 @@ jobs:
             system-vms/blockstore/src/blockstore-node-${{ matrix.arch }}.sha256
           retention-days: 1
 
+  # ── Build relay node ────────────────────────────────────────────────────
+  build-relay:
+    name: Build relay-node (${{ matrix.arch }})
+    needs: [verify-tag]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            goarch: amd64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            goarch: arm64
+
+    defaults:
+      run:
+        working-directory: system-vms/relay/src
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: true
+          cache-dependency-path: system-vms/relay/src/go.sum
+
+      - name: Build
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          go build \
+            -trimpath \
+            -ldflags="-s -w -X main.Version=${{ github.ref_name }}" \
+            -o relay-node-${{ matrix.arch }} \
+            .
+
+      - name: Compute SHA256
+        run: |
+          sha256sum relay-node-${{ matrix.arch }} \
+            | awk '{print $1}' \
+            > relay-node-${{ matrix.arch }}.sha256
+          echo "SHA256: $(cat relay-node-${{ matrix.arch }}.sha256)"
+          echo "Size:   $(stat -c%s relay-node-${{ matrix.arch }}) bytes"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: relay-node-${{ matrix.arch }}
+          path: |
+            system-vms/relay/src/relay-node-${{ matrix.arch }}
+            system-vms/relay/src/relay-node-${{ matrix.arch }}.sha256
+          retention-days: 1
+
   # ── Create GitHub Release ────────────────────────────────────────────────────
   release:
     name: Create release
     runs-on: ubuntu-24.04
-    needs: [verify-tag, build-dht, build-blockstore]
+    needs: [verify-tag, build-dht, build-blockstore, build-relay]
 
     steps:
       - name: Checkout
@@ -232,6 +295,10 @@ jobs:
             blockstore-node-amd64.sha256
             blockstore-node-arm64
             blockstore-node-arm64.sha256
+            relay-node-amd64
+            relay-node-amd64.sha256
+            relay-node-arm64
+            relay-node-arm64.sha256
           )
           for f in "${EXPECTED[@]}"; do
             if [ ! -f "dist/$f" ]; then
@@ -322,6 +389,8 @@ jobs:
             dist/dht-node-arm64
             dist/blockstore-node-amd64
             dist/blockstore-node-arm64
+            dist/relay-node-amd64
+            dist/relay-node-arm64
 
       - name: Build release notes
         id: notes
@@ -347,7 +416,7 @@ jobs:
             echo ""
             echo "| Binary | Architecture | SHA256 | Size | URL |"
             echo "|--------|-------------|--------|------|-----|"
-            for binary in dht-node blockstore-node; do
+            for binary in dht-node blockstore-node relay-node; do
               for arch in amd64 arm64; do
                 sha=$(cat dist/${binary}-${arch}.sha256)
                 size=$(stat -c%s dist/${binary}-${arch})
@@ -362,6 +431,7 @@ jobs:
               -- \
               'system-vms/dht/src/**' \
               'system-vms/blockstore/src/**' \
+              'system-vms/relay/src/**' \
               2>/dev/null | head -20 || echo "_First release._"
           } > release-notes.md
 
@@ -385,6 +455,10 @@ jobs:
             dist/blockstore-node-amd64.sha256
             dist/blockstore-node-arm64
             dist/blockstore-node-arm64.sha256
+            dist/relay-node-amd64
+            dist/relay-node-amd64.sha256
+            dist/relay-node-arm64
+            dist/relay-node-arm64.sha256
             dist/manifest.json
             dist/manifest.json.sig
             dist/manifest.json.pem
