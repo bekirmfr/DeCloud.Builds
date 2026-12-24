@@ -14,6 +14,7 @@ on:
   pull_request:
     paths:
       - 'system-vms/image/**'
+      - 'system-vms/relay/src/**'
       - '.github/workflows/system-vm-image.yml'
   push:
     tags:
@@ -48,27 +49,29 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.23.x'
-          cache-dependency-path: system-vms/dht/src/go.sum
+          go-version: '1.27.x'
+          cache-dependency-path: system-vms/relay/src/go.sum
 
       - name: Install build and test tools
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q build-essential flex bison bc libelf-dev fdisk extlinux qemu-utils qemu-system-x86 genisoimage
+          sudo apt-get install -y -q build-essential flex bison bc libelf-dev fdisk extlinux qemu-utils qemu-system-x86 genisoimage wireguard-tools
 
       - name: Build the image
         run: sudo system-vms/image/build.sh "$PWD/dist"
 
-      - name: Build a program to run in it
-        working-directory: system-vms/dht/src
+      - name: Build the programs to run in it
         env:
           CGO_ENABLED: '0'
-        run: go build -trimpath -ldflags='-s -w' -o "$RUNNER_TEMP/program" .
+        run: |
+          for role in dht relay; do
+            (cd system-vms/$role/src && go build -trimpath -ldflags='-s -w' -o "$RUNNER_TEMP/$role-node" .)
+          done
 
       - name: Start it and run the node agent's checks
         run: |
-          sudo chmod 666 /dev/kvm || true
-          system-vms/image/test.py dist/system-vm-amd64.qcow2 "$RUNNER_TEMP/program"
+          # As root, for real WireGuard connections to the relay.
+          sudo system-vms/image/test.py dist/system-vm-amd64.qcow2 "$RUNNER_TEMP/dht-node" "$RUNNER_TEMP/relay-node"
 
       - name: Checksum
         working-directory: dist

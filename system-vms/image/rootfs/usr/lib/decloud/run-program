@@ -6,9 +6,14 @@
 # The settings are the lines under "decloud_env: |" in user-data:
 #   PROGRAM_URL      where to fetch the program (node agent's artifact cache)
 #   PROGRAM_SHA256   what it must be; anything else is never run
-#   ...              everything else is passed to the program as its environment
+#   *_DATA_DIR       a folder under /var/lib that the program may write to
+#   ...              all of them are passed to the program as its environment
+#
+# The program runs as the user "program". It may set up the network (tunnels,
+# firewall) and listen on ports below 1024, and has no other rights of root.
 PROGRAM=/var/lib/decloud/program
 ENV=/run/program.env
+RIGHTS=+net_admin,+net_bind_service
 
 fail() {
 	echo "run-program: $*" >&2
@@ -17,17 +22,27 @@ fail() {
 }
 
 if [ ! -s $ENV ]; then
+	umask 077 # some settings are secret
 	mkdir -p /run/settings
 	mount -t iso9660 -o ro /dev/sr0 /run/settings || fail "no settings CD"
 	sed -n '/^decloud_env: |/,/^[^ ]/s/^  \([A-Za-z_][A-Za-z0-9_]*=.*\)/\1/p' /run/settings/user-data >$ENV.new
 	umount /run/settings
 	[ -s $ENV.new ] || fail "no decloud_env settings in user-data"
 	mv $ENV.new $ENV
+	umask 022
 fi
 
 # Not sourced by the shell: a value is text and never runs as a command.
-while IFS='=' read -r name value; do
+# Splitting with IFS would drop the "=" that a key ends with.
+while IFS= read -r line; do
+	name=${line%%=*} value=${line#*=}
 	export "$name=$value"
+	case $name=$value in
+	*..*) ;;
+	*_DATA_DIR=/var/lib/?*)
+		mkdir -p "$value" && chown program:program "$value" && chmod 0700 "$value" || fail "cannot make $value"
+		;;
+	esac
 done <$ENV
 
 matches() { echo "$PROGRAM_SHA256  $1" | sha256sum -c -s - 2>/dev/null; }
@@ -42,4 +57,5 @@ fi
 
 mkdir -p /var/lib/cloud/instance
 touch /var/lib/cloud/instance/boot-finished
-exec $PROGRAM
+exec setpriv --reuid program --regid program --clear-groups --no-new-privs \
+	--bounding-set=-all,$RIGHTS --inh-caps=-all,$RIGHTS --ambient-caps=-all,$RIGHTS $PROGRAM
