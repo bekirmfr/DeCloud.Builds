@@ -12,7 +12,8 @@
 #
 set -euo pipefail
 
-# To take a security fix, change these and release a new image.
+# A daily check keeps these current (update.sh); a fix reaches the VMs with a new
+# image release.
 # Linux 6.18 is a long-term version, maintained until December 2028.
 KERNEL_VERSION=6.18.71
 KERNEL_COMMIT=68322516d3972657bbf338e17fd1dcad276aa2ad
@@ -149,7 +150,11 @@ build_disk() {
 	rm -f "$raw"
 }
 
-build_kernel
+if [ -z "${PACKAGES_ONLY:-}" ]; then # update.sh only needs the list
+	build_kernel
+fi
 build_rootfs
-build_disk
+if [ -z "${PACKAGES_ONLY:-}" ]; then
+	build_disk
+fi
 ls -l "$OUT"

@@ -58,6 +58,8 @@ system-vms/
     kernel.config                 # What the Linux core contains
     rootfs/                       # Start-up files; run-program fetches and starts the program
     test.py                       # Starts the image and runs the node agent's checks
+    update.sh                     # Takes the newest Linux and Alpine fixes
+    packages.txt                  # What is in the image, as of the last update
   shared/
     assets/                       # Scripts shared across multiple roles
       wg-mesh-enroll.sh
@@ -66,6 +68,7 @@ system-vms/
   workflows/
     release-binaries.yml          # Builds and releases dht-node and blockstore-node
     system-vm-image.yml           # Builds and tests the image; releases it on images/v* tags
+    security-updates.yml          # Daily: pull request or issue when a security fix is out
     blockstore-tests.yml          # Tests the block store on every pull request
     dht-tests.yml                 # Tests the DHT node on every pull request
 ```
