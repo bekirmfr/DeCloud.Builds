@@ -63,7 +63,7 @@ func (o *testOrchestrator) remove(id string) {
 }
 
 func idOf(t *testing.T, storageDir string) string {
-	priv, err := loadIdentity(storageDir)
+	priv, err := loadIdentity(Config{StorageDir: storageDir})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -41,6 +41,7 @@ import (
 	"syscall"
 	"time"
 
+	"decloud-mesh"
 	"github.com/ipfs/boxo/bitswap"
 	"github.com/ipfs/boxo/bitswap/network/bsnet"
 	blockstore "github.com/ipfs/boxo/blockstore"
@@ -103,7 +104,7 @@ const (
 
 const (
 	defaultStorageDir     = "/var/lib/decloud-blockstore"
-	expectedPeersFile     = "/var/lib/decloud-blockstore/expected-peers"
+	expectedPeersFile     = "expected-peers"
 	coldStartGraceSec     = 60
 	expectedPeersFreshSec = 120
 	defaultMeshMinPeers   = 1
@@ -254,11 +255,15 @@ type Config struct {
 	VMID            string
 	OrchestratorURL string
 	BootstrapPeers  []string
+	// Standalone: this program is alone in its VM, see standalone.go.
+	Standalone bool
+	// Seed of the Ed25519 identity; nil: read it from the storage folder.
+	Seed []byte
 }
 
 func parseConfig() Config {
 	return Config{
-		StorageDir:      defaultStorageDir,
+		StorageDir:      envStr("BLOCKSTORE_DISK_DIR", defaultStorageDir),
 		ListenPort:      envInt("BLOCKSTORE_LISTEN_PORT", 5001),
 		APIPort:         envInt("BLOCKSTORE_API_PORT", 5090),
 		AdvertiseIP:     envStr("BLOCKSTORE_ADVERTISE_IP", ""),
@@ -268,6 +273,7 @@ func parseConfig() Config {
 		VMID:            envStr("BLOCKSTORE_VM_ID", ""),
 		OrchestratorURL: envStr("ORCHESTRATOR_URL", ""),
 		BootstrapPeers:  splitPeers(envStr("BLOCKSTORE_BOOTSTRAP_PEERS", "")),
+		Standalone:      os.Getenv(standaloneEnv) == "1",
 	}
 }
 
@@ -429,34 +435,44 @@ func main() {
 
 	cfg := parseConfig()
 
-	// Resolve storage quota: NodeAgent obligation state → env var → default 10 GB.
-	if quota, err := fetchStorageQuotaFromNodeAgent(); err == nil && quota > 0 {
-		log.Printf("Storage quota from NodeAgent obligation state: %d bytes (%.1f GB)",
-			quota, float64(quota)/(1024*1024*1024))
-		cfg.StorageBytes = quota
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var vm *mesh.VM
+	if cfg.Standalone {
+		var err error
+		if vm, err = newStandalone(ctx, &cfg); err != nil {
+			log.Fatalf("Setup failed: %v", err)
+		}
 	} else {
+		// Resolve storage quota: NodeAgent obligation state → default 10 GB.
+		quota, err := fetchStorageQuotaFromNodeAgent()
 		if err != nil {
-			log.Printf("NodeAgent storage quota unavailable (%v) — using env/default", err)
+			log.Printf("NodeAgent storage quota unavailable: %v", err)
 		}
-		if cfg.StorageBytes <= 0 {
-			cfg.StorageBytes = 10 * 1024 * 1024 * 1024 // 10 GB default
-			log.Printf("Storage quota defaulting to 10 GB")
+		cfg.StorageBytes = quota
+		// Resolve auth token from NodeAgent obligation state.
+		// Intentionally not injected as an env var label — fetched at runtime like the storage quota.
+		// Without it nobody could be let in; systemd starts the program again.
+		cfg.AuthToken, err = fetchAuthTokenFromNodeAgent()
+		if err != nil {
+			log.Fatalf("NodeAgent auth token unavailable: %v", err)
 		}
 	}
-	// Resolve auth token from NodeAgent obligation state.
-	// Intentionally not injected as an env var label — fetched at runtime like the storage quota.
-	// Without it nobody could be let in; systemd starts the program again.
-	token, err := fetchAuthTokenFromNodeAgent()
-	if err != nil {
-		log.Fatalf("NodeAgent auth token unavailable: %v", err)
+	if cfg.StorageBytes <= 0 {
+		cfg.StorageBytes = 10 * 1024 * 1024 * 1024
+		log.Printf("Storage quota defaulting to 10 GB")
 	}
-	cfg.AuthToken = token
 
 	log.Printf("Config: listenPort=%d apiPort=%d storageBytes=%d nodeID=%s vmID=%s",
 		cfg.ListenPort, cfg.APIPort, cfg.StorageBytes, cfg.NodeID, cfg.VMID)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	// Before the libp2p host, which waits for the tunnel. Both channels are nil unless
+	// standalone: a nil channel is never ready.
+	var tunnelTried, restart <-chan string
+	if vm != nil {
+		tunnelTried, restart = keepTunnel(ctx, vm)
+	}
 
 	node, err := setup(ctx, cfg)
 	if err != nil {
@@ -472,10 +488,21 @@ func main() {
 		log.Printf("Listening: %s/p2p/%s", addr, node.host.ID())
 	}
 	log.Printf("Block store node ready — peer ID: %s", node.host.ID())
+	if vm != nil {
+		go mesh.ServeDashboard(newDashboard(cfg, node.api()))
+		go func() {
+			<-tunnelTried
+			node.joinLoop(ctx, vm)
+		}()
+	}
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	<-sigCh
+	select {
+	case <-sigCh:
+	case reason := <-restart:
+		log.Printf("Restarting: %s", reason)
+	}
 
 	log.Println("Shutting down block store node...")
 	cancel()
@@ -523,7 +550,7 @@ func setup(ctx context.Context, cfg Config) (*BlockNode, error) {
 	cfg.StorageBytes = usableBytes(cfg.StorageBytes, cfg.StorageDir)
 	log.Printf("Usable storage: %d bytes", cfg.StorageBytes)
 
-	priv, err := loadIdentity(cfg.StorageDir)
+	priv, err := loadIdentity(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("identity: %w", err)
 	}
@@ -668,26 +695,26 @@ func setup(ctx context.Context, cfg Config) (*BlockNode, error) {
 // See P0.9 in UNIFIED_CLOUDINIT_PIPELINE_IMPLEMENTATION_PLAN.md for the
 // rationale (one identity-fetch path across all roles, no fallback paths,
 // no silent identity divergence on transient failures).
-func loadIdentity(dir string) (crypto.PrivKey, error) {
-	keyPath := filepath.Join(dir, IdentityKeyFile)
-
-	seed, err := os.ReadFile(keyPath)
-	if err != nil {
-		return nil, fmt.Errorf("read identity from %s: %w", keyPath, err)
+//
+// A standalone program got the seed from the node agent itself (cfg.Seed).
+func loadIdentity(cfg Config) (crypto.PrivKey, error) {
+	seed, source := cfg.Seed, "the node agent"
+	if seed == nil {
+		source = filepath.Join(cfg.StorageDir, IdentityKeyFile)
+		var err error
+		if seed, err = os.ReadFile(source); err != nil {
+			return nil, fmt.Errorf("read identity: %w", err)
+		}
 	}
-
 	if len(seed) != stded25519.SeedSize {
-		return nil, fmt.Errorf("identity file %s: expected %d-byte seed, got %d bytes",
-			keyPath, stded25519.SeedSize, len(seed))
+		return nil, fmt.Errorf("identity from %s: expected %d-byte seed, got %d bytes",
+			source, stded25519.SeedSize, len(seed))
 	}
-
-	fullKey := stded25519.NewKeyFromSeed(seed)
-	priv, err := crypto.UnmarshalEd25519PrivateKey(fullKey)
+	priv, err := crypto.UnmarshalEd25519PrivateKey(stded25519.NewKeyFromSeed(seed))
 	if err != nil {
-		return nil, fmt.Errorf("unmarshal Ed25519 key from %s: %w", keyPath, err)
+		return nil, fmt.Errorf("unmarshal Ed25519 key from %s: %w", source, err)
 	}
-
-	log.Printf("Loaded BlockStore identity from %s", keyPath)
+	log.Printf("Loaded BlockStore identity from %s", source)
 	return priv, nil
 }
 
@@ -746,17 +773,18 @@ func isIPOnAnyInterface(ip string) bool {
 // Bootstrap peers
 // ═══════════════════════════════════════════════════════════════════
 
-// readExpectedPeers reads the expected peer count written by bootstrap-poll.sh.
+// readExpectedPeers reads the expected peer count written by bootstrap-poll.sh or joinLoop.
 // Returns -1 (unknown) if the file is missing, unreadable, or stale.
-func readExpectedPeers() int {
-	info, err := os.Stat(expectedPeersFile)
+func readExpectedPeers(dir string) int {
+	path := filepath.Join(dir, expectedPeersFile)
+	info, err := os.Stat(path)
 	if err != nil {
 		return -1
 	}
 	if time.Since(info.ModTime()).Seconds() > expectedPeersFreshSec {
 		return -1
 	}
-	data, err := os.ReadFile(expectedPeersFile)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return -1
 	}
@@ -774,25 +802,40 @@ func (n *BlockNode) connectBootstrapPeers(ctx context.Context) {
 		return
 	}
 	log.Printf("Connecting to %d bootstrap peer(s)...", len(n.cfg.BootstrapPeers))
-	for _, addrStr := range n.cfg.BootstrapPeers {
-		maddr, err := multiaddr.NewMultiaddr(addrStr)
-		if err != nil {
-			log.Printf("Invalid bootstrap peer addr %q: %v", addrStr, err)
-			continue
-		}
-		pi, err := peer.AddrInfoFromP2pAddr(maddr)
-		if err != nil {
-			log.Printf("Parse bootstrap peer info %q: %v", addrStr, err)
-			continue
-		}
-		connCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		if err := n.host.Connect(connCtx, *pi); err != nil {
-			log.Printf("Connect to bootstrap peer %s: %v", pi.ID, err)
+	n.connectPeers(ctx, n.cfg.BootstrapPeers)
+}
+
+type connectResult struct {
+	Addr  string `json:"addr"`
+	OK    bool   `json:"ok"`
+	Error string `json:"error,omitempty"`
+}
+
+// connectPeers connects to those of the peers that aren't connected yet.
+func (n *BlockNode) connectPeers(ctx context.Context, addrs []string) (results []connectResult, connected int) {
+	results = make([]connectResult, 0, len(addrs))
+	for _, addr := range addrs {
+		result := connectResult{Addr: addr}
+		if err := n.connectPeer(ctx, addr); err != nil {
+			log.Printf("Connect to %s: %v", addr, err)
+			result.Error = err.Error()
 		} else {
-			log.Printf("Connected to bootstrap peer %s", pi.ID)
+			result.OK = true
+			connected++
 		}
-		cancel()
+		results = append(results, result)
 	}
+	return results, connected
+}
+
+func (n *BlockNode) connectPeer(ctx context.Context, addr string) error {
+	info, err := peer.AddrInfoFromString(addr)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return n.host.Connect(ctx, *info)
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1247,7 +1290,8 @@ func newHTTPServer(handler http.Handler) *http.Server {
 	}
 }
 
-func (n *BlockNode) startHTTPServer(ctx context.Context) {
+// api has no access rules of its own: guard and the dashboard decide who gets here.
+func (n *BlockNode) api() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/version", n.handleVersion)
 	mux.HandleFunc("/health", n.handleHealth)
@@ -1264,12 +1308,15 @@ func (n *BlockNode) startHTTPServer(ctx context.Context) {
 	mux.HandleFunc("/owners/", n.handleOwnerOps)
 	mux.HandleFunc("/diagnostics", n.handleDiagnostics)
 	mux.HandleFunc("/confirmed/", n.handleConfirmed)
+	return mux
+}
 
+func (n *BlockNode) startHTTPServer(ctx context.Context) {
 	// Bind to all interfaces so the NodeAgent host can reach the API
 	// via the virbr0 bridge (192.168.122.x). Customer VMs and the private
 	// network reach it too: guard decides who may do what.
 	addr := fmt.Sprintf("0.0.0.0:%d", n.cfg.APIPort)
-	srv := newHTTPServer(n.guard(mux))
+	srv := newHTTPServer(n.guard(n.api()))
 	srv.Addr = addr
 	go func() {
 		log.Printf("HTTP API listening on %s", addr)
@@ -1365,7 +1412,7 @@ func (n *BlockNode) handleHealthMesh(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	expectedPeers := readExpectedPeers()
+	expectedPeers := readExpectedPeers(n.cfg.StorageDir)
 
 	healthy := false
 	reason := ""
@@ -1567,29 +1614,7 @@ func (n *BlockNode) handleConnect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid JSON", http.StatusBadRequest)
 		return
 	}
-	results := make([]map[string]any, 0, len(req.Peers))
-	connected := 0
-	for _, addrStr := range req.Peers {
-		maddr, err := multiaddr.NewMultiaddr(addrStr)
-		if err != nil {
-			results = append(results, map[string]any{"addr": addrStr, "ok": false, "error": err.Error()})
-			continue
-		}
-		pi, err := peer.AddrInfoFromP2pAddr(maddr)
-		if err != nil {
-			results = append(results, map[string]any{"addr": addrStr, "ok": false, "error": err.Error()})
-			continue
-		}
-		connCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-		err = n.host.Connect(connCtx, *pi)
-		cancel()
-		if err != nil {
-			results = append(results, map[string]any{"addr": addrStr, "ok": false, "error": err.Error()})
-		} else {
-			results = append(results, map[string]any{"addr": addrStr, "ok": true})
-			connected++
-		}
-	}
+	results, connected := n.connectPeers(r.Context(), req.Peers)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
 		"results":   results,
