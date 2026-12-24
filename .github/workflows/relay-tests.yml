@@ -1,0 +1,34 @@
+name: Relay tests
+
+on:
+  pull_request:
+    paths:
+      - 'system-vms/relay/src/**'
+      - 'system-vms/relay/test.py'
+      - 'system-vms/relay/assets/dashboard.*' # the program embeds copies
+      - 'system-vms/relay/assets/relay-api.py' # the program must give the same answers
+      - '.github/workflows/relay-tests.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: system-vms/relay/src
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache-dependency-path: system-vms/relay/src/go.sum
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+      - run: CGO_ENABLED=0 go build -trimpath -o /tmp/relay-node .
+      - name: Next to relay-api.py, on real tunnels
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy wireguard-tools nftables iptables
+          sudo ../test.py /tmp/relay-node
