@@ -1,0 +1,154 @@
+# Looks every day for fixes that the system VMs don't have yet.
+#
+# - Image (Linux, Alpine packages): opens a pull request with the new versions,
+#   or refreshes the open one.
+# - Programs (Go and its libraries): opens an issue per program that lists the
+#   known holes its code can reach, and closes it once there are none. No pull
+#   request, since taking a new library can need changes to the code.
+#
+# Nothing reaches a VM by itself: a fix needs a merge, a signed release tag, and
+# the VMs replaced.
+#
+# Needs, in Settings > Actions > General: "Allow GitHub Actions to create and
+# approve pull requests". GitHub stops daily runs after 60 days without activity
+# in the repository, and says so by mail.
+
+name: Security updates
+
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+  # A change to this check is tried out, without opening anything.
+  pull_request:
+    paths:
+      - 'system-vms/image/update.sh'
+      - '.github/workflows/security-updates.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-updates-${{ github.ref }}
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Look for newer versions
+        run: |
+          sudo system-vms/image/update.sh
+          git diff
+
+      - name: Open or refresh the pull request
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: security-updates/image
+        run: |
+          set -euo pipefail
+          if git diff --quiet; then
+            echo "The image is up to date."
+            exit 0
+          fi
+          if git fetch -q --depth 1 origin "$BRANCH" 2>/dev/null && git diff --quiet FETCH_HEAD -- system-vms/image; then
+            echo "The open branch has these versions already."
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git switch -q -c "$BRANCH"
+            git commit -qam 'System VM image: newest Linux and Alpine fixes'
+            git push -q --force origin "$BRANCH"
+          fi
+          {
+            echo 'The daily check found newer versions for the system VM image:'
+            echo '```diff'
+            git diff -U0 origin/main "$(git rev-parse -q --verify "$BRANCH" || echo FETCH_HEAD)" -- system-vms/image | grep -E '^[-+][^-+]'
+            echo '```'
+            echo '1. Press "Approve workflows to run" below, so that the new image is built and tested.'
+            echo '2. Merge when the checks are green.'
+            echo '3. Release it with a signed tag `images/vX.Y.Z`, and set that version in the Orchestrator.'
+            echo
+            echo 'Running VMs keep their old image until they are replaced.'
+          } >"$RUNNER_TEMP/body.md"
+          number=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh pr edit "$number" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh pr create --head "$BRANCH" --base main \
+              --title 'System VM image: newest Linux and Alpine fixes' --body-file "$RUNNER_TEMP/body.md"
+          fi
+
+  programs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        # go: what release-binaries.yml builds the program with.
+        include:
+          - { program: dht, go: '1.23.x' }
+          - { program: blockstore, go: '1.23.x' }
+          - { program: relay, go: '1.27.x' }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          check-latest: true
+          cache-dependency-path: system-vms/${{ matrix.program }}/src/go.sum
+
+      - name: Look for known holes
+        id: scan
+        working-directory: system-vms/${{ matrix.program }}/src
+        env:
+          GOTOOLCHAIN: local
+        run: |
+          go version
+          rc=0
+          "$(go env GOPATH)/bin/govulncheck" . | tee "$RUNNER_TEMP/found.txt" || rc=${PIPESTATUS[0]}
+          # 3: it found some. Anything else is a failed check, not a clean one.
+          [ "$rc" = 0 ] || [ "$rc" = 3 ] || exit "$rc"
+          echo "holes=$rc" >>"$GITHUB_OUTPUT"
+
+      - name: Open, refresh or close the issue
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: "Security fixes needed: ${{ matrix.program }} program"
+          HOLES: ${{ steps.scan.outputs.holes }}
+        run: |
+          set -euo pipefail
+          number=$(gh issue list --state open --limit 200 --json number,title --jq 'map(select(.title == env.TITLE))[0].number // empty')
+          if [ "$HOLES" = 0 ]; then
+            [ -z "$number" ] || gh issue close "$number" --comment 'The daily check no longer finds any.'
+            exit 0
+          fi
+          {
+            echo 'Known holes in Go or its libraries that this program can reach (found by govulncheck):'
+            echo '```'
+            head -c 50000 "$RUNNER_TEMP/found.txt"
+            echo '```'
+          } >"$RUNNER_TEMP/body.md"
+          if [ -n "$number" ]; then
+            gh issue edit "$number" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh issue create --title "$TITLE" --body-file "$RUNNER_TEMP/body.md"
+          fi
