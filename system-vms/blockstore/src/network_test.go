@@ -8,12 +8,17 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 	"unsafe"
+
+	"github.com/libp2p/go-libp2p/core/peer"
 )
 
 // Real stores on this machine: libp2p, gossip, HTTP API and disk, only with short intervals.
@@ -26,6 +31,49 @@ type testStore struct {
 	url  string
 }
 
+const testToken = "token of the node"
+
+// testOrchestrator sends the guest list: the identities it was told about.
+type testOrchestrator struct {
+	*httptest.Server
+	mu     sync.Mutex
+	guests []string
+}
+
+var orchestrator = func() *testOrchestrator {
+	o := &testOrchestrator{}
+	o.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		json.NewEncoder(w).Encode(map[string]any{"peerIds": o.guests})
+	}))
+	return o
+}()
+
+func (o *testOrchestrator) invite(id string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.guests = append(o.guests, id)
+}
+
+func (o *testOrchestrator) remove(id string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.guests = slices.DeleteFunc(o.guests, func(g string) bool { return g == id })
+}
+
+func idOf(t *testing.T, storageDir string) string {
+	priv, err := loadIdentity(storageDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := peer.IDFromPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id.String()
+}
+
 func freePort(t *testing.T) int {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -36,6 +84,11 @@ func freePort(t *testing.T) int {
 }
 
 func startStore(t *testing.T, cfg Config, peers ...*testStore) *testStore {
+	t.Helper()
+	return launchStore(t, cfg, false, peers...)
+}
+
+func launchStore(t *testing.T, cfg Config, uninvited bool, peers ...*testStore) *testStore {
 	t.Helper()
 	cfg.AdvertiseIP = "127.0.0.1"
 	if cfg.APIPort == 0 {
@@ -51,7 +104,14 @@ func startStore(t *testing.T, cfg Config, peers ...*testStore) *testStore {
 		if err := os.WriteFile(filepath.Join(cfg.StorageDir, IdentityKeyFile), seed, 0600); err != nil {
 			t.Fatal(err)
 		}
+		if !uninvited {
+			orchestrator.invite(idOf(t, cfg.StorageDir))
+		}
 	}
+	if cfg.OrchestratorURL == "" {
+		cfg.OrchestratorURL = orchestrator.URL
+	}
+	cfg.AuthToken = testToken
 	cfg.BootstrapPeers = nil
 	for _, p := range peers {
 		cfg.BootstrapPeers = append(cfg.BootstrapPeers, fmt.Sprintf("%s/p2p/%s", p.host.Addrs()[0], p.host.ID()))
@@ -75,6 +135,30 @@ func startStore(t *testing.T, cfg Config, peers ...*testStore) *testStore {
 		resp.Body.Close()
 		return ""
 	})
+	if !uninvited { // blockstore-bootstrap-poll.sh repeats this too
+		eventually(t, "connected", func() string {
+			var err error
+			others, connected := 0, 0
+			for _, p := range peers {
+				if p.host.ID() == s.host.ID() { // it restarted itself
+					continue
+				}
+				others++
+				if err = s.host.Connect(ctx, peer.AddrInfo{ID: p.host.ID(), Addrs: p.host.Addrs()}); err != nil {
+					continue
+				}
+				if len(p.host.Network().ConnsToPeer(s.host.ID())) > 0 {
+					connected++
+				} else { // the other side refused, this one doesn't know yet
+					s.host.Network().ClosePeer(p.host.ID())
+				}
+			}
+			if connected < others {
+				return fmt.Sprintf("%d of %d, last error %v", connected, others, err)
+			}
+			return ""
+		})
+	}
 	return s
 }
 
@@ -102,7 +186,9 @@ func (s *testStore) restart(t *testing.T, wiped bool, peers ...*testStore) *test
 func (s *testStore) post(t *testing.T, path string, body []byte) (int, []byte) {
 	t.Helper()
 	client := http.Client{Timeout: 20 * time.Second}
-	resp, err := client.Post(s.url+path, "application/json", bytes.NewReader(body))
+	req, _ := http.NewRequest(http.MethodPost, s.url+path, bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
