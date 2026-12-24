@@ -7,6 +7,8 @@
 #   PROGRAM_URL      where to fetch the program (node agent's artifact cache)
 #   PROGRAM_SHA256   what it must be; anything else is never run
 #   *_DATA_DIR       a folder under /var/lib that the program may write to
+#   *_DISK_DIR       the same, but on the data disk, which the node keeps when it
+#                    replaces this VM
 #   ...              all of them are passed to the program as its environment
 #
 # The program runs as the user "program". It may set up the network (tunnels,
@@ -32,6 +34,29 @@ if [ ! -s $ENV ]; then
 	umask 022
 fi
 
+# Puts the data disk at $1. A disk that cannot be used stops the program: it must
+# not look healthy without its data.
+mount_data_disk() {
+	disk=
+	for d in /sys/block/vd*; do
+		[ "$(cat "$d/serial")" != decloud-data ] || disk=/dev/${d##*/}
+	done
+	[ -n "$disk" ] || fail "no data disk"
+	# Only a disk that has never been used is formatted. The two features are off
+	# because Debian 12, which may get this disk back, leaves them off.
+	if cmp -s -n 1048576 "$disk" /dev/zero; then
+		echo "run-program: empty data disk, formatting"
+		mkfs.ext4 -q -m 0 -O ^orphan_file,^metadata_csum_seed "$disk" || fail "cannot format the data disk"
+	fi
+	# 1 to 3 mean repaired. The last VM may have been stopped hard.
+	e2fsck -fy "$disk" || [ $? -lt 4 ] || fail "cannot repair the data disk"
+	resize2fs "$disk" || fail "cannot enlarge the data disk" # the node may have
+	mkdir -p "$1"
+	# nodelalloc: a block is on disk before its name is. Otherwise a hard stop can
+	# leave empty files that the block store would take for blocks.
+	mount -t ext4 -o nosuid,nodev,noexec,noatime,nodelalloc,errors=panic "$disk" "$1" || fail "cannot mount the data disk"
+}
+
 # Not sourced by the shell: a value is text and never runs as a command.
 # Splitting with IFS would drop the "=" that a key ends with.
 while IFS= read -r line; do
@@ -41,6 +66,15 @@ while IFS= read -r line; do
 	*..*) ;;
 	*_DATA_DIR=/var/lib/?*)
 		mkdir -p "$value" && chown program:program "$value" && chmod 0700 "$value" || fail "cannot make $value"
+		;;
+	*_DISK_DIR=/var/lib/?*)
+		mountpoint -q "$value" || mount_data_disk "$value"
+		# In the Debian VM the program ran as root. The folder itself comes last, so
+		# that this starts over when it was cut off.
+		if [ "$(stat -c %U "$value")" != program ]; then
+			find "$value" -mindepth 1 -maxdepth 1 -exec chown -R program:program {} + &&
+				chmod 0700 "$value" && chown program:program "$value" || fail "cannot hand over $value"
+		fi
 		;;
 	esac
 done <$ENV
