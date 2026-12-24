@@ -74,7 +74,7 @@ jobs:
       - name: Start it and run the node agent's checks
         run: |
           # As root, for real WireGuard connections to the relay.
-          sudo system-vms/image/test.py dist/system-vm-amd64.qcow2 \
+          sudo BLOCKS=50000 system-vms/image/test.py dist/system-vm-amd64.qcow2 \
             "$RUNNER_TEMP/dht-node" "$RUNNER_TEMP/relay-node" "$RUNNER_TEMP/blockstore-node"
 
       - name: Checksum

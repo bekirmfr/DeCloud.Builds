@@ -416,10 +416,7 @@ def test_blockstore(folder: pathlib.Path, image: str, sha256: str):
         ok(vm.run(*CURL, f"http://localhost:{STORE_PORT}/manifests")[0] != 0, "being in the VM gives no rights")
 
         blocks = Blocks()
-        began = time.time()
-        blocks.write_many(vm, BLOCKS, 4096)
-        ok(True, f"{BLOCKS} blocks stored in {time.time() - began:.0f} s")
-        check_memory(vm, f"block store, {BLOCKS} blocks")
+        blocks.write_many(vm, 100, 4096)
         blocks.write_many(vm, 100, MIB)
         check_memory(vm, "block store, 100 blocks of 1 MB")
 
@@ -468,6 +465,20 @@ def test_blockstore(folder: pathlib.Path, image: str, sha256: str):
         raw.unlink()
 
         ok(refused(start("store-no-disk", None), "no data disk"), "a missing data disk is noticed")
+
+        many = folder / "many.qcow2"
+        subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", many, "10G"], check=True)
+        vm = start("store-many", many)
+        wait_until_healthy(vm, STORE_PORT)
+        blocks = Blocks()
+        began = time.time()
+        blocks.write_many(vm, BLOCKS, 4096)
+        ok(True, f"{BLOCKS} blocks stored in {time.time() - began:.0f} s")
+        check_memory(vm, f"block store, {BLOCKS} blocks")
+        vm.stop()
+        vm.start()
+        wait_until_healthy(vm, STORE_PORT)
+        check_memory(vm, f"block store, {BLOCKS} blocks, after a restart")
 
         if os.geteuid() == 0:
             # As Debian 12 formats it and its store leaves it: all files belong to root.
