@@ -1,11 +1,17 @@
 #!/bin/sh
-# Runs once at boot, before everything else.
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys
-mount -t tmpfs -o mode=0755,size=16m run /run
-mount -o remount,rw /
+# Runs once at boot, before everything else. The system disk stays read-only;
+# only /var, a partition of its own, and memory can be written.
+mount -t proc -o nosuid,nodev,noexec proc /proc
+mount -t sysfs -o nosuid,nodev,noexec sysfs /sys
+mount -t tmpfs -o nosuid,nodev,noexec,mode=0755,size=16m run /run
+mount -t tmpfs -o nosuid,nodev,noexec,mode=1777,size=16m tmp /tmp
+mount -t ext4 -o nosuid,nodev,errors=panic /dev/vda2 /var
 ip link set lo up
 ip link set eth0 up
+
+# How many connections the relay's firewall can follow. The kernel's own choice
+# grows with memory; this is what a relay with 512 MB had.
+echo 32768 >/proc/sys/net/netfilter/nf_conntrack_max
 
 # The node agent takes this file as "the VM has finished setting up".
 # run-program creates it again once the program is in place.

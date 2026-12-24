@@ -14,17 +14,20 @@ set -euo pipefail
 
 # To take a security fix, change these and release a new image.
 # Linux 6.18 is a long-term version, maintained until December 2028.
-KERNEL_VERSION=6.18.70
-KERNEL_COMMIT=faea3d7bf80f735e5d82e7aff9702cf9001fdb07
+KERNEL_VERSION=6.18.71
+KERNEL_COMMIT=68322516d3972657bbf338e17fd1dcad276aa2ad
 ALPINE_VERSION=3.25.1
 ALPINE_SHA256=b1382140c8e6c1b83d2aa7a1e2f1ea96d049110e9e75f79ea64af63ec0fa5a53
 
 # bash and curl: the node agent's health checks run them inside the VM.
-PACKAGES="alpine-baselayout busybox bash curl ca-certificates-bundle qemu-guest-agent"
+# setpriv: starts the program without root's rights.
+PACKAGES="alpine-baselayout busybox bash curl ca-certificates-bundle qemu-guest-agent setpriv"
 
 # The size the disk appears to have. Empty space takes no room in the image.
 # It must not be larger than the smallest system VM disk (DHT: 2 GB).
 DISK_MB=2048
+# Of that, the read-only system. The rest is /var.
+SYSTEM_MB=128
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$(mkdir -p "${1:-$HERE/dist}" && cd "${1:-$HERE/dist}" && pwd)
@@ -92,19 +95,27 @@ build_rootfs() {
 	echo "linux-$KERNEL_VERSION" >>"$OUT/system-vm-amd64.packages.txt"
 
 	cp -r "$HERE/rootfs/." "$root/"
-	chown -R 0:0 "$root/etc/inittab" "$root/usr/lib/decloud"
+	chown -R 0:0 "$root/etc/inittab" "$root/etc/udhcpc" "$root/usr/lib/decloud"
 	chmod 0755 "$root"/usr/lib/decloud/*
 	# Nobody logs in: no password works and no login prompt is started.
 	sed -i 's/^root:[^:]*:/root:!:/' "$root/etc/shadow"
+	# What the VM's program runs as.
+	echo 'program:x:1000:1000::/var/empty:/bin/false' >>"$root/etc/passwd"
+	echo 'program:x:1000:' >>"$root/etc/group"
+	echo 'program:!::0:::::' >>"$root/etc/shadow"
+	ln -sf ../run/resolv.conf "$root/etc/resolv.conf"
 }
 
 build_disk() {
 	log "Making the disk"
-	local raw=$WORK/disk.raw mnt=$WORK/mnt start=2048 loop
+	local raw=$WORK/disk.raw mnt=$WORK/mnt var=$WORK/var start=2048 size=$((SYSTEM_MB * 2048)) loop
 	rm -f "$raw"
 	truncate -s "${DISK_MB}M" "$raw"
-	# One bootable Linux partition, started by the PC BIOS through extlinux.
-	echo "start=$start, type=83, bootable" | sfdisk -q "$raw"
+	# The system, started by the PC BIOS through extlinux, and /var.
+	sfdisk -q "$raw" <<-PARTITIONS
+		start=$start, size=$size, type=83, bootable
+		start=$((start + size)), type=83
+	PARTITIONS
 	dd if=/usr/lib/EXTLINUX/mbr.bin of="$raw" bs=440 count=1 conv=notrunc status=none
 
 	mkdir -p "$mnt" "$WORK/root/boot"
@@ -118,12 +129,20 @@ build_disk() {
 		KERNEL /boot/vmlinuz
 		APPEND root=/dev/vda1 rootfstype=ext4 ro console=ttyS0 quiet panic=10 init=/sbin/init
 	CONF
-	loop=$(losetup -f --show -o $((start * 512)) "$raw")
+	rm -rf "$var"
+	mv "$WORK/root/var" "$var"
+	mkdir "$WORK/root/var"
+
+	loop=$(losetup -f --show -o $((start * 512)) --sizelimit $((size * 512)) "$raw")
 	# extlinux cannot start from a disk with the 64bit feature.
 	mke2fs -q -t ext4 -O ^64bit,^metadata_csum -e panic -m 1 -d "$WORK/root" "$loop"
 	mount "$loop" "$mnt"
 	extlinux --install "$mnt/boot" 2>/dev/null
 	umount "$mnt"
+	losetup -d "$loop"
+
+	loop=$(losetup -f --show -o $(((start + size) * 512)) "$raw")
+	mke2fs -q -t ext4 -e panic -m 1 -d "$var" "$loop"
 	losetup -d "$loop"
 
 	qemu-img convert -c -O qcow2 "$raw" "$OUT/system-vm-amd64.qcow2"
