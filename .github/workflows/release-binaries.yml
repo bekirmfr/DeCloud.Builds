@@ -430,6 +430,7 @@ jobs:
             git log --oneline $(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || git rev-list --max-parents=0 HEAD)..HEAD \
               -- \
               'system-vms/dht/src/**' \
+              'system-vms/mesh/**' \
               'system-vms/blockstore/src/**' \
               'system-vms/relay/src/**' \
               2>/dev/null | head -20 || echo "_First release._"

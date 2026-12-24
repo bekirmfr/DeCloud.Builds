@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"decloud-mesh"
 	"github.com/ipfs/go-cid"
 	leveldb "github.com/ipfs/go-ds-leveldb"
 	"github.com/libp2p/go-libp2p"
@@ -173,7 +174,7 @@ func main() {
 	// Standalone mode: this program does the jobs of the VM's helper scripts
 	// itself (see standalone.go). It waits here until the node agent has handed
 	// over the node's identity, and sets cfg.AdvertiseIP from the relay config.
-	var vm *standalone
+	var vm *mesh.VM
 	var privKey crypto.PrivKey
 	var err error
 	if os.Getenv(standaloneEnv) == "1" {
@@ -320,7 +321,7 @@ func main() {
 	// nil unless standalone: a nil channel is never ready.
 	var restart <-chan string
 	if vm != nil {
-		restart = vm.start(ctx, state, api)
+		restart = startStandalone(ctx, vm, cfg, state, api)
 	}
 
 	log.Printf("DHT node is ready (peer ID: %s)", h.ID())

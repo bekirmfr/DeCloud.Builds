@@ -1,4 +1,8 @@
-package main
+// Package mesh is what the program of a system VM behind the relay (DHT, block
+// store) does for the VM itself: it asks the node agent who it is, keeps the
+// tunnel to the relay, joins its network at the Orchestrator and serves its
+// dashboard. There are no scripts, timers or web server in these VMs.
+package mesh
 
 import (
 	"context"
@@ -16,19 +20,20 @@ import (
 )
 
 const (
-	meshInterface = "wg-mesh"
-	meshKeepalive = 25 * time.Second
+	interfaceName = "wg-mesh"
+	keepalive     = 25 * time.Second
 	defaultMTU    = 1220
 
-	meshRetry    = 15 * time.Second
-	meshInterval = 60 * time.Second
+	retryInterval = 15 * time.Second
+	checkInterval = 60 * time.Second
 
 	// A tunnel with a 25 s keepalive renews its handshake about every 2 minutes.
 	// Without one for 3 minutes, the relay no longer knows this VM.
 	handshakeStale = 180 * time.Second
 )
 
-var meshNetwork = netip.MustParsePrefix("10.20.0.0/16")
+// Network holds the addresses of all nodes and system VMs.
+var Network = netip.MustParsePrefix("10.20.0.0/16")
 
 // tunnel is the WireGuard interface to the relay.
 type tunnel interface {
@@ -37,53 +42,121 @@ type tunnel interface {
 	lastHandshake() (time.Time, error)
 }
 
-// mesh keeps this VM connected to the relay's WireGuard mesh.
-type mesh struct {
-	agent       *nodeAgent
-	tunnel      tunnel
-	nodeID      string
-	vmID        string
-	advertiseIP string // the address libp2p was started with
-	now         func() time.Time
+// VM is this VM's place in the mesh.
+type VM struct {
+	Agent  *Agent
+	NodeID string
+	ID     string
+	// AdvertiseIP is the tunnel address that libp2p was started with; empty when
+	// there was no relay yet.
+	AdvertiseIP string
+
+	tunnel tunnel
+	now    func() time.Time
 
 	current relayConfig // the relay the tunnel is set up for
 	joined  time.Time   // when the relay last accepted us; zero = not joined
 }
 
+// Start waits for the node's identity and reads the relay config once, so that
+// the program's libp2p host starts with the right key and address.
+//
+// It never makes up a key: a peer ID that the node agent does not know would join
+// the network as a stranger. While it waits, /health does not answer, and the node
+// agent decides when that has lasted too long.
+func Start(ctx context.Context, role, nodeID, vmID string) (*VM, State, error) {
+	for {
+		vm, state, err := start(ctx, role, nodeID, vmID)
+		if err == nil {
+			return vm, state, nil
+		}
+		log.Printf("Waiting for this node's identity: %v", err)
+		if !Sleep(ctx, identityRetry) {
+			return nil, State{}, ctx.Err()
+		}
+	}
+}
+
+func start(ctx context.Context, role, nodeID, vmID string) (*VM, State, error) {
+	gateway, err := defaultGateway()
+	if err != nil {
+		return nil, State{}, fmt.Errorf("no default gateway: %w", err)
+	}
+	agent := NewAgent(role, fmt.Sprintf("http://%s:%d", gateway, nodeAgentPort))
+	state, err := agent.State(ctx)
+	if err != nil {
+		return nil, State{}, err
+	}
+	vm := &VM{Agent: agent, NodeID: nodeID, ID: vmID, tunnel: wgTunnel{name: interfaceName}, now: time.Now}
+	// Without a relay yet, start anyway: KeepTunnel ends once the address is known.
+	if relay, err := agent.relay(ctx); err == nil {
+		p, _ := relay.tunnelPrefix() // checked by relay()
+		vm.AdvertiseIP = p.Addr().String()
+	} else {
+		log.Printf("Starting without a tunnel address: %v", err)
+	}
+	return vm, state, nil
+}
+
+// KeepTunnel keeps the tunnel up. It calls ready after the first try, so that the
+// program can reach others from then on. It returns a reason when the program must
+// restart, because libp2p takes its address only at start; the VM's init starts it
+// again. It returns "" when ctx ends.
+func (m *VM) KeepTunnel(ctx context.Context, ready func()) string {
+	wait, restart := m.step(ctx)
+	ready()
+	for restart == "" && Sleep(ctx, wait) {
+		wait, restart = m.step(ctx)
+	}
+	return restart
+}
+
+// Sleep waits for d and reports false when ctx ended first.
+func Sleep(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
 // step brings the tunnel in line with the node agent's relay config and joins
 // again when the relay has stopped answering. It returns how long to wait before
 // the next step, or a reason to restart the program.
-func (m *mesh) step(ctx context.Context) (wait time.Duration, restart string) {
-	relay, err := m.agent.relay(ctx)
+func (m *VM) step(ctx context.Context) (wait time.Duration, restart string) {
+	relay, err := m.Agent.relay(ctx)
 	switch {
 	case err == nil:
 		p, _ := relay.tunnelPrefix() // checked by relay()
-		if ip := p.Addr().String(); ip != m.advertiseIP {
-			return 0, fmt.Sprintf("tunnel address changed from %q to %s", m.advertiseIP, ip)
+		if ip := p.Addr().String(); ip != m.AdvertiseIP {
+			return 0, fmt.Sprintf("tunnel address changed from %q to %s", m.AdvertiseIP, ip)
 		}
 	case m.current == relayConfig{}:
 		log.Printf("mesh: %v", err)
-		return meshRetry, ""
+		return retryInterval, ""
 	default:
 		// The node agent may be restarting. Keep the tunnel we have.
 		relay = m.current
 	}
 
 	if relay == m.current && !m.joined.IsZero() && !m.stale() {
-		return meshInterval, ""
+		return checkInterval, ""
 	}
 	if err := m.join(ctx, relay); err != nil {
 		log.Printf("mesh: join failed: %v", err)
 		m.joined = time.Time{}
-		return meshRetry, ""
+		return retryInterval, ""
 	}
 	m.joined = m.now()
-	log.Printf("mesh: joined through relay %s as %s", relay.RelayEndpoint, m.advertiseIP)
-	return meshInterval, ""
+	log.Printf("mesh: joined through relay %s as %s", relay.RelayEndpoint, m.AdvertiseIP)
+	return checkInterval, ""
 }
 
 // stale reports that the relay has not answered since well after we joined.
-func (m *mesh) stale() bool {
+func (m *VM) stale() bool {
 	last, err := m.tunnel.lastHandshake()
 	if err != nil {
 		log.Printf("mesh: tunnel unreadable: %v", err)
@@ -95,9 +168,9 @@ func (m *mesh) stale() bool {
 	return m.now().Sub(last) > handshakeStale
 }
 
-func (m *mesh) join(ctx context.Context, relay relayConfig) error {
+func (m *VM) join(ctx context.Context, relay relayConfig) error {
 	// Read the key each time, so that a new key takes effect on the next join.
-	id, err := m.agent.state(ctx)
+	id, err := m.Agent.State(ctx)
 	if err != nil {
 		return err
 	}
@@ -113,7 +186,7 @@ func (m *mesh) join(ctx context.Context, relay relayConfig) error {
 	if err != nil {
 		return err
 	}
-	return m.agent.enroll(ctx, key.PublicKey().String(), p.Addr(), m.nodeID, m.vmID)
+	return m.Agent.enroll(ctx, key.PublicKey().String(), p.Addr(), m.NodeID, m.ID)
 }
 
 // wgTunnel is a tunnel on the kernel's WireGuard.
@@ -155,15 +228,15 @@ func (t wgTunnel) configure(key wgtypes.Key, c relayConfig) error {
 		return err
 	}
 	defer wg.Close()
-	keepalive := meshKeepalive
+	every := keepalive
 	if err := wg.ConfigureDevice(t.name, wgtypes.Config{
 		PrivateKey:   &key,
 		ReplacePeers: true,
 		Peers: []wgtypes.PeerConfig{{
 			PublicKey:                   relayKey,
 			Endpoint:                    endpoint,
-			PersistentKeepaliveInterval: &keepalive,
-			AllowedIPs:                  []net.IPNet{ipNet(meshNetwork)},
+			PersistentKeepaliveInterval: &every,
+			AllowedIPs:                  []net.IPNet{ipNet(Network)},
 		}},
 	}); err != nil {
 		return fmt.Errorf("configure %s: %w", t.name, err)
@@ -190,7 +263,7 @@ func (t wgTunnel) configure(key wgtypes.Key, c relayConfig) error {
 	if err := netlink.LinkSetUp(dev); err != nil {
 		return err
 	}
-	dst := ipNet(meshNetwork)
+	dst := ipNet(Network)
 	if err := netlink.RouteReplace(&netlink.Route{
 		LinkIndex: dev.Attrs().Index,
 		Scope:     netlink.SCOPE_LINK,
