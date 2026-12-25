@@ -73,7 +73,7 @@ func TestUninvitedStore(t *testing.T) {
 
 	// It lets everybody in itself, and knows where the others are.
 	stranger := launchStore(t, Config{}, true)
-	stranger.guests.set([]string{hostID(stores[0]).String(), hostID(stores[1]).String()})
+	stranger.guests.set(guestAnswer{PeerIDs: []string{stores[0].id(), stores[1].id()}})
 	for _, s := range stores {
 		stranger.host.Peerstore().AddAddrs(hostID(s), s.host.Addrs(), time.Hour)
 		if _, err := stranger.fetchFrom(context.Background(), hostID(s).String(), cidOf(data[0])); err == nil {
@@ -81,7 +81,7 @@ func TestUninvitedStore(t *testing.T) {
 		}
 	}
 	// It claims to host the VM, with a newer and empty list: "delete everything".
-	stranger.report(t, 99, 98, 1, disk(1, "evil"))
+	stranger.claim(t, 99, 98, 1, disk(1, "evil"))
 	time.Sleep(5 * HeartbeatInterval)
 	for _, s := range stores {
 		s.syncAll(context.Background())
@@ -139,17 +139,10 @@ func TestStoresOnlyRead(t *testing.T) {
 	}
 }
 
-// Without the orchestrator, known stores go on, also after a restart.
+// Without the orchestrator, known stores go on with known VMs, also after a restart.
 func TestOrchestratorAway(t *testing.T) {
-	stores := startStores(t, 2)
-	eventually(t, "both have the list", func() string {
-		for _, s := range stores {
-			if !s.guests.has(hostID(stores[0])) || !s.guests.has(hostID(stores[1])) {
-				return "not yet"
-			}
-		}
-		return ""
-	})
+	host, others := startOrdered(t, 2, 1)
+	stores := append([]*testStore{host}, others...)
 	for i, s := range stores {
 		s.stop()
 		cfg := s.cfg

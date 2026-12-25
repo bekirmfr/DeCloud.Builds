@@ -1,16 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"log"
+	"slices"
 	"time"
 
-	"github.com/ipfs/go-cid"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
-	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
 )
 
@@ -32,17 +32,8 @@ type presenceHeartbeat struct {
 // store is one live block store, as this one knows it.
 type store struct {
 	id   string
-	key  [32]byte // place on the hash ring
 	full bool
 	seen time.Time
-}
-
-func storeKey(id string) [32]byte {
-	p, err := peer.Decode(id)
-	if err != nil {
-		return sha256.Sum256([]byte(id))
-	}
-	return sha256.Sum256([]byte(p))
 }
 
 // startPresence joins the presence topic. Only block stores do, DHT nodes don't.
@@ -101,7 +92,7 @@ func (n *BlockNode) receiveHeartbeats(ctx context.Context, sub *pubsub.Subscript
 		n.host.Peerstore().AddAddr(msg.GetFrom(), addr, 3*HeartbeatInterval)
 		n.storesMu.Lock()
 		_, known := n.stores[hb.PeerID]
-		n.stores[hb.PeerID] = store{id: hb.PeerID, key: storeKey(hb.PeerID), full: hb.Full, seen: time.Now()}
+		n.stores[hb.PeerID] = store{id: hb.PeerID, full: hb.Full, seen: time.Now()}
 		n.storesMu.Unlock()
 		if !known {
 			log.Printf("Block store %s at %s joined", cidShort(hb.PeerID), hb.Addr)
@@ -124,6 +115,8 @@ func (n *BlockNode) dropSilentStores() bool {
 	return dropped
 }
 
+func (n *BlockNode) self() store { return store{id: n.host.ID().String(), full: n.isFull()} }
+
 // liveStores returns the other live stores. A connected one counts before its first
 // heartbeat too, or a store that just started would think it is alone and take everything.
 func (n *BlockNode) liveStores() []store {
@@ -135,48 +128,83 @@ func (n *BlockNode) liveStores() []store {
 	}
 	for _, p := range n.pubsub.ListPeers(GossipSubPresenceTopic) {
 		if id := p.String(); n.stores[id].id == "" {
-			result = append(result, store{id: id, key: storeKey(id)})
+			result = append(result, store{id: id})
 		}
 	}
 	return result
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// Which store keeps a block
+// Which stores keep a VM
 // ═══════════════════════════════════════════════════════════════════
+//
+// Each copy of a VM sits whole on one store. Every store sorts all live stores by a number
+// made from the VM and the store. The first ones with room keep a copy each. All stores
+// get the same order from the same guest list, so nobody has to hand out copies.
 
-// closer: is a nearer to the block than b? Every store computes the same order.
-func closer(a, b *[32]byte, block *[32]byte) bool {
-	for i := range block {
-		if x, y := a[i]^block[i], b[i]^block[i]; x != y {
-			return x < y
+// order returns the stores that may keep a copy of a VM, the first choice first. Not the
+// one on the VM's own node, which is lost together with the VM, and none that breaks the
+// customer's location rules. Stores of an owner who has one before them come last.
+func (g *guestList) order(vm guestVM, live []store) []store {
+	type candidate struct {
+		store
+		owner int
+		rank  [32]byte
+	}
+	var all []candidate
+	owners := make(map[int]bool)
+	g.mu.RLock()
+	if host, ok := g.stores[vm.Host]; ok {
+		owners[host.Owner] = true
+	}
+	for _, s := range live {
+		known, ok := g.stores[s.id]
+		if ok && s.id != vm.Host && vm.allows(known) {
+			all = append(all, candidate{s, known.Owner, sha256.Sum256([]byte(vm.VMID + "/" + s.id))})
 		}
 	}
-	return false
-}
+	g.mu.RUnlock()
+	slices.SortFunc(all, func(a, b candidate) int { return bytes.Compare(a.rank[:], b.rank[:]) })
 
-func blockKey(c cid.Cid) [32]byte { return sha256.Sum256(c.Bytes()) }
-
-// storesAhead returns the stores that come before `self` for this block. The store on
-// the VM's own node never counts: it is lost together with the VM.
-func storesAhead(self [32]byte, others []store, hostID string, c cid.Cid) []store {
-	block := blockKey(c)
-	var ahead []store
-	for _, s := range others {
-		if s.id != hostID && closer(&s.key, &self, &block) {
-			ahead = append(ahead, s)
+	first := make([]store, 0, len(all))
+	var sameOwner []store
+	for _, c := range all {
+		if owners[c.owner] {
+			sameOwner = append(sameOwner, c.store)
+		} else {
+			owners[c.owner] = true
+			first = append(first, c.store)
 		}
 	}
-	return ahead
+	return append(first, sameOwner...)
 }
 
-// isKeeper: a VM's block belongs on the first `copies` stores that have room.
-func isKeeper(self [32]byte, others []store, hostID string, c cid.Cid, copies int) bool {
+// front returns the stores that keep the VM: up to the last of the first `copies` with
+// room. A full one among them keeps what it has, and the next ones take the rest.
+func front(order []store, copies int) []store {
 	withRoom := 0
-	for _, s := range storesAhead(self, others, hostID, c) {
+	for i, s := range order {
 		if !s.full {
 			withRoom++
 		}
+		if withRoom == copies {
+			return order[:i+1]
+		}
 	}
-	return withRoom < max(copies, 1)
+	return order
+}
+
+// needed: does `me` have to keep a block? Not if enough stores before it in the order have
+// it or will get it.
+func needed(order []store, me string, copies int, has func(id string) bool) bool {
+	before := 0
+	for _, s := range order {
+		if s.id == me {
+			return before < copies
+		}
+		if !s.full || has(s.id) {
+			before++
+		}
+	}
+	return false
 }

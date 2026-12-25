@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"slices"
 	"sync"
 	"time"
 
@@ -20,9 +21,10 @@ import (
 // Getting the blocks this store has to keep
 // ═══════════════════════════════════════════════════════════════════
 //
-// Every SyncInterval, and when a store joins or leaves, each store looks at the block
-// lists of the others, fetches what it has to keep and lacks, and deletes what a VM no
-// longer needs. A new block is also announced on the new-blocks topic, so it usually
+// Every SyncInterval, and when a store joins or leaves, each store looks at the VMs it
+// has to keep: it reads the block lists of the VM's own store and of the others that keep
+// it, fetches what it lacks, and deletes what a VM no longer needs or others keep instead.
+// A new block is also announced on the new-blocks topic, so it usually
 // arrives before the next round. Whatever goes wrong with a block, the next round
 // tries it again: there is nothing to retry or repair in between.
 
@@ -282,30 +284,28 @@ func (n *BlockNode) getBlock(w http.ResponseWriter, r *http.Request, c cid.Cid, 
 
 // ── new-blocks topic ─────────────────────────────────────────────────────────
 
-func (n *BlockNode) handleNewBlockAnnouncement(ann NewBlockAnnouncement) {
+func (n *BlockNode) handleNewBlockAnnouncement(from string, ann NewBlockAnnouncement) {
 	c, err := cid.Decode(ann.CID)
 	if err != nil || ann.VMId == "" {
 		return
 	}
-	stores := n.liveStores()
-	keep := isKeeper(n.key, stores, ann.SourcePeerID, c, ann.ReplicationFactor)
-	n.mu.Lock()
-	if keep {
-		n.diag.XORAccepted++
-	} else {
-		n.diag.XORRejected++
-	}
-	n.mu.Unlock()
-	if !keep {
+	vm, ok := n.guests.vm(ann.VMId)
+	if !ok || vm.Host != from { // new here, or moved, or a false claim
+		n.guests.ask()
 		return
 	}
-	job := fetchJob{c: c, vmId: ann.VMId}
-	for _, s := range stores {
-		if s.id == ann.SourcePeerID {
-			job.sources = []string{s.id}
-		}
+	order := n.guests.order(vm, append(n.liveStores(), n.self()))
+	keep := needed(order, n.self().id, vm.Copies, func(string) bool { return false })
+	n.mu.Lock()
+	if keep {
+		n.diag.Accepted++
+	} else {
+		n.diag.Rejected++
 	}
-	n.fetches.add(job)
+	n.mu.Unlock()
+	if keep {
+		n.fetches.add(fetchJob{c: c, vmId: vm.VMID, sources: []string{from}})
+	}
 }
 
 // ── Sync ─────────────────────────────────────────────────────────────────────
@@ -335,131 +335,131 @@ func (n *BlockNode) runSync(ctx context.Context) {
 }
 
 func (n *BlockNode) syncAll(ctx context.Context) {
-	stores := n.liveStores()
-	holders := make(map[string][]store) // VM → stores that know it
-	var mu sync.Mutex
-	forEach(stores, func(s store) {
-		var list struct {
-			VMIds []string `json:"vmIds"`
-		}
-		if n.getJSON(ctx, s.id, "/owners", &list) != nil {
-			return
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		for _, id := range list.VMIds {
-			holders[id] = append(holders[id], s)
-		}
-	})
-
-	queued := 0
-	for vmId, known := range holders {
+	stores := append(n.liveStores(), n.self())
+	vms, queued := 0, 0
+	for _, vm := range n.guests.allVMs() {
 		if ctx.Err() != nil {
 			return
 		}
-		answers := make(map[string]ownerAnswer, len(known))
-		forEach(known, func(s store) {
+		if k, mine := n.syncVM(ctx, vm, stores); mine {
+			vms++
+			queued += k
+		}
+	}
+	if vms > 0 {
+		n.diagLog.Add("sync", map[string]interface{}{"stores": len(stores) - 1, "vms": vms, "queued": queued})
+	}
+}
+
+// syncVM compares one VM's lists with what is here. Returns the number of blocks to fetch,
+// and whether this store has anything to do with the VM.
+func (n *BlockNode) syncVM(ctx context.Context, vm guestVM, stores []store) (queued int, mine bool) {
+	me := n.self().id
+	if vm.Host == me || !n.guests.knowsStore(me) {
+		return 0, false
+	}
+	order := n.guests.order(vm, stores)
+	keepers := front(order, vm.Copies)
+	hosted, wasHere := n.hostedAnswer(vm.VMID)
+	if !wasHere && !slices.ContainsFunc(keepers, func(s store) bool { return s.id == me }) && len(n.owners.list(vm.VMID)) == 0 {
+		return 0, false
+	}
+
+	answers := make(map[string]ownerAnswer)
+	ask := func(list []store) {
+		var mu sync.Mutex
+		forEach(list, func(s store) {
 			var a ownerAnswer
-			if n.getJSON(ctx, s.id, "/owners/"+url.PathEscape(vmId), &a) == nil {
+			if s.id != me && n.getJSON(ctx, s.id, "/owners/"+url.PathEscape(vm.VMID), &a) == nil {
 				mu.Lock()
 				answers[s.id] = a
 				mu.Unlock()
 			}
 		})
-		queued += n.syncVM(ctx, vmId, stores, answers)
 	}
-	if len(holders) > 0 {
-		n.diagLog.Add("sync", map[string]interface{}{"stores": len(stores), "vms": len(holders), "queued": queued})
+	ask(append(slices.DeleteFunc(slices.Clone(stores), func(s store) bool { return s.id != vm.Host }), keepers...))
+	host, hostUp := answers[vm.Host]
+	if !hostUp { // others may still have what the keepers lack
+		ask(order[len(keepers):])
 	}
-}
-
-// syncVM compares one VM's lists with what is here. Returns the number of blocks to fetch.
-func (n *BlockNode) syncVM(ctx context.Context, vmId string, stores []store, answers map[string]ownerAnswer) int {
-	meta, _ := n.loadOwnerMeta(vmId)
-	hostID := ""
-	for id, a := range answers {
-		if a.Hosting && (hostID == "" || a.Version > answers[hostID].Version) {
-			hostID = id
+	if wasHere {
+		if !host.Hosting || host.Version <= hosted.Version {
+			return 0, true // it is on its way to another node, which hasn't taken over yet
 		}
-	}
-	if mine, here := n.hostedAnswer(vmId); here {
-		if hostID == "" || answers[hostID].Version <= mine.Version {
-			return 0 // the VM runs on this node
-		}
-		n.forgetHosted(vmId) // it moved away
+		n.forgetHosted(vm.VMID)
 	}
 
-	// The VM's own node knows what is current. An answer older than what this store
-	// has seen comes from a node the VM has left.
-	host := answers[hostID]
-	upToDate := hostID != "" && host.Version >= meta.ManifestVersion
+	// The VM's own node knows what is current. If its answer is older than what this store
+	// has seen, the VM came back to a node it had left before.
+	meta, _ := n.loadOwnerMeta(vm.VMID)
+	upToDate := host.Hosting && host.Version >= meta.ManifestVersion
 	want := make(map[string]struct{})
 	if upToDate {
-		meta = ownerMetadata{ReplicationFactor: host.ReplicationFactor, ManifestVersion: host.Version, HostPeerID: hostID}
-		n.saveOwnerMeta(vmId, meta)
+		n.saveOwnerMeta(vm.VMID, ownerMetadata{ReplicationFactor: vm.Copies, ManifestVersion: host.Version})
 		for _, c := range host.CIDs {
 			want[c] = struct{}{}
 		}
-		n.fetches.keepOnly(vmId, want)
 		if host.Complete {
 			n.deleteMu.Lock()
-			n.dropOutdated(ctx, vmId, host.CIDs, host.Older)
+			n.dropOutdated(ctx, vm.VMID, host.CIDs, host.Older)
 			n.deleteMu.Unlock()
 		}
-	} else {
-		// It is away, or runs an earlier release. The others still make up for a
-		// store that was lost.
-		for id, a := range answers {
-			if meta.HostPeerID == "" {
-				meta.HostPeerID = a.HostPeerID
-			}
-			if meta.HostPeerID == "" && len(answers) == 1 {
-				meta.HostPeerID = id // nobody else has the VM's blocks
-			}
-			meta.ReplicationFactor = max(meta.ReplicationFactor, a.ReplicationFactor)
+	} else { // the others still make up for a store that was lost
+		for _, a := range answers {
 			for _, c := range a.CIDs {
 				want[c] = struct{}{}
 			}
 		}
 	}
-	if meta.HostPeerID == n.host.ID().String() {
-		return 0 // the VM runs on this node, with a node agent of an earlier release
-	}
-	copies := max(meta.ReplicationFactor, 1)
 
-	holding := make(map[string][]string) // block → stores that have it
-	copied := make(map[string]int)       // block → copies outside the VM's own node
-	for _, s := range stores {
+	sources := make(map[string][]string)          // block → stores that have it
+	keeps := make(map[string]map[string]struct{}) // store → blocks it has and won't delete
+	kept := make(map[string]int)                  // block → stores that keep it
+	if hostUp {                                   // most likely to have a block, so first
+		for _, c := range host.CIDs {
+			sources[c] = []string{vm.Host}
+		}
+	}
+	for _, s := range order {
 		a, ok := answers[s.id]
-		if !ok {
+		if !ok || a.Hosting { // that would be the list of a VM that has left it
 			continue
 		}
+		keeps[s.id] = make(map[string]struct{}, len(a.CIDs))
 		for _, c := range a.CIDs {
-			if s.id == meta.HostPeerID { // most likely to have it, so first
-				holding[c] = append([]string{s.id}, holding[c]...)
-				continue
-			}
-			holding[c] = append(holding[c], s.id)
-			copied[c]++
+			sources[c] = append(sources[c], s.id)
+			keeps[s.id][c] = struct{}{}
+		}
+		for _, c := range a.Spare {
+			delete(keeps[s.id], c)
+		}
+		for c := range keeps[s.id] {
+			kept[c]++
 		}
 	}
+	isNeeded := func(cidStr string) bool {
+		return needed(order, me, vm.Copies, func(id string) bool { _, ok := keeps[id][cidStr]; return ok })
+	}
 
-	queued := 0
+	missing := make(map[string]struct{})
+	var jobs []fetchJob
 	for cidStr := range want {
 		c, err := cid.Decode(cidStr)
-		if err != nil {
+		if err != nil || !isNeeded(cidStr) || n.keepIfHere(ctx, c, vm.VMID) || n.isFull() {
 			continue
 		}
-		if n.keepIfHere(ctx, c, vmId) {
-			continue
-		}
-		if copied[cidStr] >= copies || n.isFull() || !isKeeper(n.key, stores, meta.HostPeerID, c, copies) {
-			continue
-		}
-		n.fetches.add(fetchJob{c: c, vmId: vmId, sources: holding[cidStr]})
-		queued++
+		missing[cidStr] = struct{}{}
+		jobs = append(jobs, fetchJob{c: c, vmId: vm.VMID, sources: sources[cidStr]})
 	}
-	return queued
+	if upToDate {
+		n.fetches.keepOnly(vm.VMID, missing)
+	}
+	for _, j := range jobs {
+		n.fetches.add(j)
+	}
+	// Where the location rules allow fewer stores than copies, these are all there can be.
+	n.dropSpare(ctx, vm.VMID, min(vm.Copies, len(order)), isNeeded, kept)
+	return len(jobs), true
 }
 
 // forEach runs f for every store, a few at a time, and waits for all.
