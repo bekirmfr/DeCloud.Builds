@@ -216,12 +216,13 @@ func TestOutdatedBlocks(t *testing.T) {
 					confirmed = nil
 				}
 				h.update(v.number, confirmed, v.cids)
+				h.forget(false)
 			}
 			current, older := h.blocks()
 			slices.Sort(current)
 			slices.Sort(older)
-			if !slices.Equal(current, tc.current) || !slices.Equal(older, tc.older) || h.complete() != tc.complete {
-				t.Errorf("current %v, older %v, complete %v", current, older, h.complete())
+			if !slices.Equal(current, tc.current) || !slices.Equal(older, tc.older) || h.complete(false) != tc.complete {
+				t.Errorf("current %v, older %v, complete %v", current, older, h.complete(false))
 			}
 		})
 	}
