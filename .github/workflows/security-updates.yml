@@ -97,7 +97,7 @@ jobs:
         # go: what release-binaries.yml builds the program with.
         include:
           - { program: dht, go: '1.23.x' }
-          - { program: blockstore, go: '1.23.x' }
+          - { program: blockstore, go: '1.27.x' }
           - { program: relay, go: '1.27.x' }
     steps:
       - uses: actions/checkout@v4

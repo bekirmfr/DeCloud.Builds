@@ -250,7 +250,7 @@ func roomForGuests() (network.ResourceManager, error) {
 	defaults := rcmgr.DefaultLimits
 	libp2p.SetDefaultServiceLimits(&defaults)
 	return rcmgr.NewResourceManager(rcmgr.NewFixedLimiter(limits.Build(defaults.AutoScale())),
-		rcmgr.WithLimitPeersPerCIDR([]rcmgr.ConnLimitPerCIDR{{BitMask: 32, ConnCount: connsPerAddress}}, nil))
+		rcmgr.WithLimitPerSubnet([]rcmgr.ConnLimitPerSubnet{{PrefixLength: 32, ConnCount: connsPerAddress}}, nil))
 }
 
 func storeClient(h host.Host) *http.Client {

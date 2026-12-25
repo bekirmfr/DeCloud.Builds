@@ -42,7 +42,7 @@ import (
 	"time"
 
 	"github.com/ipfs/boxo/bitswap"
-	bsnetwork "github.com/ipfs/boxo/bitswap/network"
+	"github.com/ipfs/boxo/bitswap/network/bsnet"
 	blockstore "github.com/ipfs/boxo/blockstore"
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
@@ -602,7 +602,7 @@ func setup(ctx context.Context, cfg Config) (*BlockNode, error) {
 		log.Printf("Warning: could not write peer-id file: %v", err)
 	}
 
-	kadDHT, err := dht.New(ctx, h,
+	kadDHT, err := dht.New(h,
 		dht.Mode(dht.ModeClient),
 		dht.ProtocolPrefix("/decloud"),
 	)
@@ -613,8 +613,8 @@ func setup(ctx context.Context, cfg Config) (*BlockNode, error) {
 		log.Printf("Warning: DHT bootstrap: %v", err)
 	}
 
-	bsNet := bsnetwork.NewFromIpfsHost(h, kadDHT)
-	bsExch := bitswap.New(ctx, bsNet, bs)
+	bsNet := bsnet.NewFromIpfsHost(h)
+	bsExch := bitswap.New(ctx, bsNet, kadDHT, bs)
 
 	ps, err := pubsub.NewGossipSub(ctx, h, pubsub.WithDefaultValidator(guests.validGossip, pubsub.WithValidatorInline(true)))
 	if err != nil {
