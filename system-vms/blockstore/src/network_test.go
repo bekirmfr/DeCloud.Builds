@@ -33,34 +33,79 @@ type testStore struct {
 
 const testToken = "token of the node"
 
-// testOrchestrator sends the guest list: the identities it was told about.
+// testOrchestrator sends the guest list: the stores and VMs it was told about.
 type testOrchestrator struct {
 	*httptest.Server
-	mu     sync.Mutex
-	guests []string
+	mu      sync.Mutex
+	stores  []guestStore
+	vms     map[string]guestVM
+	deleted []string
 }
 
 var orchestrator = func() *testOrchestrator {
-	o := &testOrchestrator{}
+	o := &testOrchestrator{vms: make(map[string]guestVM)}
 	o.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		o.mu.Lock()
 		defer o.mu.Unlock()
-		json.NewEncoder(w).Encode(map[string]any{"peerIds": o.guests})
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/blockstore/guests":
+			answer := guestAnswer{Stores: o.stores}
+			for _, s := range o.stores {
+				answer.PeerIDs = append(answer.PeerIDs, s.PeerID)
+			}
+			for _, vm := range o.vms {
+				answer.VMs = append(answer.VMs, vm)
+			}
+			json.NewEncoder(w).Encode(answer)
+		case "POST /api/blockstore/deleted-vms":
+			var asked []string
+			json.NewDecoder(r.Body).Decode(&asked)
+			asked = slices.DeleteFunc(asked, func(id string) bool { return !slices.Contains(o.deleted, id) })
+			json.NewEncoder(w).Encode(map[string]any{"vmIds": asked})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
 	}))
 	return o
 }()
 
+// invite: every store has its own owner and place.
 func (o *testOrchestrator) invite(id string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.guests = append(o.guests, id)
+	o.stores = append(o.stores, guestStore{PeerID: id, Owner: len(o.stores), Place: len(o.stores)})
 }
 
 func (o *testOrchestrator) remove(id string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.guests = slices.DeleteFunc(o.guests, func(g string) bool { return g == id })
+	o.stores = slices.DeleteFunc(o.stores, func(s guestStore) bool { return s.PeerID == id })
 }
+
+// place gives the VM to the node of a store. Its copies may be anywhere, or only with the
+// given stores.
+func (o *testOrchestrator) place(vmId string, on *testStore, copies int, only ...*testStore) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	vm := guestVM{VMID: vmId, Host: on.id(), Copies: copies}
+	for _, s := range only {
+		i := slices.IndexFunc(o.stores, func(g guestStore) bool { return g.PeerID == s.id() })
+		vm.Places = append(vm.Places, o.stores[i].Place)
+	}
+	o.vms[vmId] = vm
+	o.deleted = slices.DeleteFunc(o.deleted, func(id string) bool { return id == vmId })
+}
+
+func (o *testOrchestrator) unlist(vmId string, deleted bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	delete(o.vms, vmId)
+	if deleted {
+		o.deleted = append(o.deleted, vmId)
+	}
+}
+
+func (s *testStore) id() string { return s.host.ID().String() }
 
 func idOf(t *testing.T, storageDir string) string {
 	priv, err := loadIdentity(Config{StorageDir: storageDir})
@@ -125,7 +170,7 @@ func launchStore(t *testing.T, cfg Config, uninvited bool, peers ...*testStore) 
 		t.Fatal(err)
 	}
 	s := &testStore{BlockNode: n, url: fmt.Sprintf("http://127.0.0.1:%d", cfg.APIPort)}
-	s.stop = func() { cancel(); n.host.Close() }
+	s.stop = func() { cancel(); n.host.Close(); n.working.Wait() }
 	t.Cleanup(func() { s.stop() })
 	eventually(t, "HTTP API", func() string {
 		resp, err := http.Get(s.url + "/health")
@@ -214,6 +259,13 @@ func disk(count int, content string) [][]byte {
 // report does what the node agent does for a new version of a VM's disk.
 func (s *testStore) report(t *testing.T, version, confirmed, copies int, disk [][]byte) {
 	t.Helper()
+	orchestrator.place(testVM, s, copies)
+	s.claim(t, version, confirmed, copies, disk)
+}
+
+// claim: the same, whatever the orchestrator thinks of it.
+func (s *testStore) claim(t *testing.T, version, confirmed, copies int, disk [][]byte) {
+	t.Helper()
 	cids := make([]string, len(disk))
 	for i, data := range disk {
 		cids[i] = cidOf(data).String()
@@ -262,6 +314,22 @@ func copies(stores []*testStore, disk [][]byte, min, max int) string {
 	return fmt.Sprintf("want %d to %d copies of %d blocks, but (copies:blocks) %v", min, max, len(disk), wrong)
 }
 
+// wholeCopies: `want` stores have the whole disk, and the others none of it.
+func wholeCopies(stores []*testStore, disk [][]byte, want int) string {
+	whole := 0
+	for _, s := range stores {
+		if copies([]*testStore{s}, disk, 1, 1) == "" {
+			whole++
+		} else if p := copies([]*testStore{s}, disk, 0, 0); p != "" {
+			return "a store has a part of the disk: " + p
+		}
+	}
+	if whole != want {
+		return fmt.Sprintf("%d whole copies, want %d", whole, want)
+	}
+	return ""
+}
+
 func TestNetwork(t *testing.T) {
 	for _, tc := range []struct{ stores, copies int }{{2, 1}, {3, 1}, {3, 2}, {10, 1}, {10, 3}} {
 		t.Run(fmt.Sprintf("%d stores, %d copies", tc.stores, tc.copies), func(t *testing.T) {
@@ -287,6 +355,8 @@ func TestNetwork(t *testing.T) {
 				t.Fatal("the confirmed version is damaged: ", p)
 			}
 
+			eventually(t, "each copy is whole on one store", func() string { return wholeCopies(others, v3, tc.copies) })
+
 			others[0] = others[0].restart(t, true, stores[0], stores[tc.stores-1])
 			eventually(t, "a wiped store is filled again", func() string { return copies(others, v3, tc.copies, tc.stores) })
 
@@ -308,17 +378,21 @@ func TestNetwork(t *testing.T) {
 }
 
 func TestFullStorePassesBlocksOn(t *testing.T) {
-	big := startStores(t, 2)
+	host, order := startOrdered(t, 3, 1)
+	next := order[1]
+	order[0].stop()
+	cfg := order[0].cfg
+	cfg.StorageBytes = 300_000
+	small := startStore(t, cfg, host, next)
 	data := disk(200, "one") // 11 bytes × 500 × 200 = 1.1 MB
-	small := startStore(t, Config{StorageBytes: 300_000}, big...)
-	big[0].report(t, 1, 0, 1, data)
+	host.report(t, 1, 0, 1, data)
 
-	eventually(t, "every block has a copy", func() string { return copies([]*testStore{big[1], small}, data, 1, 2) })
+	eventually(t, "every block has a copy", func() string { return copies([]*testStore{next, small}, data, 1, 2) })
 	if !small.isFull() || small.usedPercent() > 100 {
 		t.Errorf("small store is at %.0f%%", small.usedPercent())
 	}
 	small.post(t, "/gc", nil)
-	if p := copies([]*testStore{big[1], small}, data, 1, 2); p != "" {
+	if p := copies([]*testStore{next, small}, data, 1, 2); p != "" {
 		t.Error("cleanup deleted the only copy: ", p)
 	}
 }
@@ -333,14 +407,6 @@ func TestCleanupDeletesOnlySpareCopies(t *testing.T) {
 			s.post(t, "/blocks?owner="+testVM, b)
 		}
 	}
-	eventually(t, "stores know the VM's node", func() string {
-		for _, s := range stores[1:] {
-			if meta, _ := s.loadOwnerMeta(testVM); meta.HostPeerID == "" {
-				return "not yet"
-			}
-		}
-		return ""
-	})
 	// Both now have far too little room and clean up at the same time.
 	for i := 1; i <= 2; i++ {
 		cfg := stores[i].cfg

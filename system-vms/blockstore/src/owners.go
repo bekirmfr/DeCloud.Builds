@@ -168,7 +168,6 @@ func writeFileAtomic(path string, data []byte) error {
 type ownerMetadata struct {
 	ReplicationFactor int       `json:"replicationFactor"`
 	ManifestVersion   int       `json:"manifestVersion"`
-	HostPeerID        string    `json:"hostPeerId,omitempty"` // the store on the VM's own node
 	LastUpdated       time.Time `json:"lastUpdated"`
 }
 
@@ -186,7 +185,7 @@ func (n *BlockNode) loadOwnerMeta(vmId string) (meta ownerMetadata, ok bool) {
 
 func (n *BlockNode) saveOwnerMeta(vmId string, meta ownerMetadata) {
 	if old, ok := n.loadOwnerMeta(vmId); vmId == "" || (ok && old.ReplicationFactor == meta.ReplicationFactor &&
-		old.ManifestVersion == meta.ManifestVersion && old.HostPeerID == meta.HostPeerID) {
+		old.ManifestVersion == meta.ManifestVersion) {
 		return
 	}
 	meta.LastUpdated = time.Now().UTC()
@@ -319,8 +318,7 @@ func (n *BlockNode) hostedAnswer(vmId string) (a ownerAnswer, ok bool) {
 	if !ok {
 		return
 	}
-	a = ownerAnswer{VMId: vmId, Hosting: true, Complete: h.complete(), Version: h.Version,
-		HostPeerID: n.host.ID().String()}
+	a = ownerAnswer{VMId: vmId, Hosting: true, Complete: h.complete(), Version: h.Version}
 	a.CIDs, a.Older = h.blocks()
 	return a, true
 }
@@ -396,10 +394,59 @@ func (n *BlockNode) dropOutdated(ctx context.Context, vmId string, current, olde
 	n.diagLog.Add("outdated_deleted", map[string]interface{}{"vmId": vmId, "blocks": deleted})
 }
 
+func (n *BlockNode) spareBlocks(vmId string) []string {
+	n.spareMu.Lock()
+	defer n.spareMu.Unlock()
+	return keys(n.spare[vmId])
+}
+
+// dropSpare deletes the blocks of a VM that this store doesn't have to keep and that
+// `copies` other stores keep. `kept` says how many do.
+//
+// Stores can disagree for a while about who comes first, and must not delete a block
+// because of each other. So a store first tells the others that it may delete a block, and
+// deletes it in a later round, after new answers. Whoever is second to say so sees the
+// first one's word, doesn't count on its copy, and keeps its own.
+func (n *BlockNode) dropSpare(ctx context.Context, vmId string, copies int, needed func(cid string) bool, kept map[string]int) {
+	n.deleteMu.Lock()
+	defer n.deleteMu.Unlock()
+	n.spareMu.Lock()
+	said := n.spare[vmId]
+	n.spareMu.Unlock()
+
+	spare := make(map[string]struct{})
+	var now []string
+	for _, c := range n.owners.list(vmId) {
+		if needed(c) {
+			continue
+		}
+		if _, ok := said[c]; ok && kept[c] >= copies {
+			now = append(now, c)
+		} else {
+			spare[c] = struct{}{}
+		}
+	}
+	if len(now) > 0 {
+		deleted := n.deleteBlocks(ctx, n.owners.remove(vmId, now))
+		log.Printf("VM %s: %d blocks are kept by other stores now, %d deleted here (the rest belongs to other VMs)", vmId, len(now), deleted)
+		n.diagLog.Add("spare_deleted", map[string]interface{}{"vmId": vmId, "blocks": deleted})
+	}
+	n.spareMu.Lock()
+	if len(spare) > 0 {
+		n.spare[vmId] = spare
+	} else {
+		delete(n.spare, vmId)
+	}
+	n.spareMu.Unlock()
+}
+
 func (n *BlockNode) deleteOwnerBlocks(ctx context.Context, vmId string) {
 	n.deleteMu.Lock()
 	defer n.deleteMu.Unlock()
 	n.forgetHosted(vmId)
+	n.spareMu.Lock()
+	delete(n.spare, vmId)
+	n.spareMu.Unlock()
 	_ = os.Remove(n.metaPath(vmId))
 	all := n.owners.list(vmId)
 	deleted := n.deleteBlocks(ctx, n.owners.remove(vmId, all))
@@ -430,7 +477,12 @@ func (n *BlockNode) handleOwnerList(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "GET only", http.StatusMethodNotAllowed)
 		return
 	}
-	// A VM on this node counts even while its blocks are missing here.
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"vmIds": n.knownVMs()})
+}
+
+// knownVMs: a VM on this node counts even while its blocks are missing here.
+func (n *BlockNode) knownVMs() []string {
 	ids := make(map[string]struct{})
 	for _, id := range n.owners.vmIds() {
 		ids[id] = struct{}{}
@@ -440,8 +492,7 @@ func (n *BlockNode) handleOwnerList(w http.ResponseWriter, r *http.Request) {
 		ids[id] = struct{}{}
 	}
 	n.hostedMu.Unlock()
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"vmIds": keys(ids)})
+	return keys(ids)
 }
 
 // ownerAnswer is the reply to GET /owners/{vmId}. A store of an earlier release sends
@@ -450,13 +501,14 @@ type ownerAnswer struct {
 	VMId string `json:"vmId"`
 	// CIDs: from the VM's own node, all blocks of the current version, held there or
 	// not. From any other store, the blocks it holds for the VM.
-	CIDs              []string `json:"cids"`
+	CIDs []string `json:"cids"`
+	// Spare: those of CIDs that this store may delete, so nobody counts on them.
+	Spare             []string `json:"spare,omitempty"`
 	Hosting           bool     `json:"hosting,omitempty"`  // the VM runs on this node
 	Complete          bool     `json:"complete,omitempty"` // blocks in neither list are outdated
 	Older             []string `json:"older,omitempty"`    // of earlier versions, still needed
 	Version           int      `json:"version,omitempty"`
 	ReplicationFactor int      `json:"replicationFactor,omitempty"`
-	HostPeerID        string   `json:"hostPeerId,omitempty"`
 }
 
 // ── GET|DELETE /owners/{vmId} ────────────────────────────────────────────────
@@ -482,7 +534,7 @@ func (n *BlockNode) getOwner(w http.ResponseWriter, vmId string) {
 	meta, _ := n.loadOwnerMeta(vmId)
 	answer, hosting := n.hostedAnswer(vmId)
 	if !hosting {
-		answer = ownerAnswer{VMId: vmId, CIDs: n.owners.list(vmId), Version: meta.ManifestVersion, HostPeerID: meta.HostPeerID}
+		answer = ownerAnswer{VMId: vmId, CIDs: n.owners.list(vmId), Spare: n.spareBlocks(vmId), Version: meta.ManifestVersion}
 		if len(answer.CIDs) == 0 {
 			http.Error(w, "vmId not found", http.StatusNotFound)
 			return

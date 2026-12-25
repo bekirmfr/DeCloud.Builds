@@ -21,9 +21,6 @@ import (
 	"bufio"
 	"context"
 	stded25519 "crypto/ed25519"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -70,7 +67,6 @@ var Version = "dev"
 
 const (
 	GossipSubTopic         = "decloud/blockstore/new-blocks"
-	GossipSubVmDelTopic    = "decloud/blockstore/vm-deleted"
 	GossipSubPresenceTopic = "decloud/blockstore/presence"
 	IdentityKeyFile        = "identity.key"
 	PeerIDFile             = "peer-id"
@@ -177,9 +173,9 @@ type DiagCounters struct {
 	DHTAnnounceSuccess int64     `json:"dhtAnnounceSuccess"`
 	DHTAnnounceFail    int64     `json:"dhtAnnounceFail"`
 	LastAnnounceAt     time.Time `json:"lastAnnounceAt,omitempty"`
-	// XOR proximity decisions
-	XORAccepted int64 `json:"xorAccepted"`
-	XORRejected int64 `json:"xorRejected"`
+	// New blocks that this store has to keep, or not. The dashboard knows the old names.
+	Accepted int64 `json:"xorAccepted"`
+	Rejected int64 `json:"xorRejected"`
 	// GC
 	GCRunCount      int64 `json:"gcRunCount"`
 	GCBlocksEvicted int64 `json:"gcBlocksEvicted"`
@@ -378,8 +374,6 @@ type BlockNode struct {
 	bstore         blockstore.Blockstore
 	bsExch         *bitswap.Bitswap
 
-	key [32]byte // place on the hash ring, see placement.go
-
 	// deleteMu: held for writing while blocks are chosen and deleted, for reading while
 	// one is stored and noted as needed. Otherwise a block could be deleted because an
 	// old version is outdated, just when a new version starts to use it.
@@ -395,6 +389,9 @@ type BlockNode struct {
 	hostedMu sync.Mutex
 	hosted   map[string]*hostedVM // VMs on this node
 
+	spareMu sync.Mutex
+	spare   map[string]map[string]struct{} // VM → blocks that may be deleted, see dropSpare
+
 	guests    *guestList
 	storeHTTP *http.Client // talks to other stores, see peers.go
 
@@ -403,6 +400,7 @@ type BlockNode struct {
 
 	fetches      *fetchQueue
 	syncRequests chan struct{}
+	working      sync.WaitGroup // what changes blocks in the background
 
 	// Manifest registry
 	manifestsMu sync.RWMutex
@@ -514,7 +512,14 @@ func (n *BlockNode) start(ctx context.Context) error {
 		return fmt.Errorf("read the blocks on disk: %w", err)
 	}
 	n.loadExistingManifests(ctx)
-	go n.guests.keepFresh(ctx, n.host)
+	n.working.Go(func() {
+		n.guests.keepFresh(ctx, n.host, func(changed bool) {
+			n.dropDeletedVMs(ctx)
+			if changed {
+				n.requestSync()
+			}
+		})
+	})
 	if err := n.serveStores(ctx); err != nil {
 		return fmt.Errorf("serve other stores: %w", err)
 	}
@@ -527,11 +532,10 @@ func (n *BlockNode) start(ctx context.Context) error {
 	if err := n.startPresence(ctx); err != nil {
 		return fmt.Errorf("join the presence topic: %w", err)
 	}
-	go n.startVmDeletedSubscription(ctx)
-	go n.runSync(ctx)
+	n.working.Go(func() { n.runSync(ctx) })
 	n.startHTTPServer(ctx)
 	for i := 0; i < GossipSubFetchWorkers; i++ {
-		go n.runFetchWorker(ctx)
+		n.working.Go(func() { n.runFetchWorker(ctx) })
 	}
 	return nil
 }
@@ -658,9 +662,9 @@ func setup(ctx context.Context, cfg Config) (*BlockNode, error) {
 		accessTimes:  make(map[string]time.Time),
 		blockSizes:   make(map[string]int64),
 		manifests:    make(map[string]*ResourceManifest),
-		key:          storeKey(h.ID().String()),
 		owners:       loadOwnerIndex(filepath.Join(cfg.StorageDir, OwnersSubdir)),
 		hosted:       loadHosted(filepath.Join(cfg.StorageDir, OwnersSubdir)),
+		spare:        make(map[string]map[string]struct{}),
 		stores:       make(map[string]store),
 		guests:       guests,
 		storeHTTP:    storeClient(h),
@@ -901,7 +905,7 @@ func (n *BlockNode) startGossipSubSubscription(ctx context.Context) error {
 				"source": cidShort(ann.SourceNodeID),
 			})
 
-			n.handleNewBlockAnnouncement(ann)
+			n.handleNewBlockAnnouncement(msg.GetFrom().String(), ann)
 		}
 	}()
 	return nil
@@ -954,83 +958,6 @@ func (n *BlockNode) publishNewBlock(c cid.Cid, size int64, ownerVMId string, man
 			"size": size,
 		})
 	}
-}
-
-// ═══════════════════════════════════════════════════════════════════
-// VM-deleted GossipSub subscription
-// ═══════════════════════════════════════════════════════════════════
-
-type VmDeletedEvent struct {
-	VmId      string `json:"vmId"`
-	NodeId    string `json:"nodeId"`
-	Timestamp string `json:"timestamp"`
-	Signature string `json:"signature"`
-}
-
-func (n *BlockNode) startVmDeletedSubscription(ctx context.Context) {
-	topic, err := n.pubsub.Join(GossipSubVmDelTopic)
-	if err != nil {
-		log.Printf("vm-deleted: failed to join topic: %v", err)
-		return
-	}
-	sub, err := topic.Subscribe()
-	if err != nil {
-		log.Printf("vm-deleted: failed to subscribe: %v", err)
-		return
-	}
-	log.Printf("Subscribed to GossipSub topic: %s", GossipSubVmDelTopic)
-
-	for {
-		msg, err := sub.Next(ctx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			log.Printf("vm-deleted: receive error: %v", err)
-			continue
-		}
-		if msg.ReceivedFrom == n.host.ID() {
-			continue
-		}
-		var evt VmDeletedEvent
-		if err := json.Unmarshal(msg.Data, &evt); err != nil {
-			log.Printf("vm-deleted: invalid payload: %v", err)
-			continue
-		}
-		if err := n.verifyVmDeletedEvent(evt); err != nil {
-			log.Printf("vm-deleted: rejected event for VM %s: %v", evt.VmId, err)
-			continue
-		}
-		go n.deleteOwnerBlocks(ctx, evt.VmId)
-	}
-}
-
-func (n *BlockNode) verifyVmDeletedEvent(evt VmDeletedEvent) error {
-	if evt.VmId == "" || evt.NodeId == "" || evt.Timestamp == "" || evt.Signature == "" {
-		return fmt.Errorf("missing required fields")
-	}
-	ts, err := time.Parse(time.RFC3339, evt.Timestamp)
-	if err != nil {
-		return fmt.Errorf("invalid timestamp: %w", err)
-	}
-	diff := time.Since(ts)
-	if diff < 0 {
-		diff = -diff
-	}
-	if diff > 5*time.Minute {
-		return fmt.Errorf("timestamp too old or too far in future: %v", diff)
-	}
-	if n.cfg.AuthToken == "" {
-		return fmt.Errorf("no auth token configured — cannot verify event")
-	}
-	message := fmt.Sprintf("%s:%s:%s", evt.VmId, evt.NodeId, evt.Timestamp)
-	mac := hmac.New(sha256.New, []byte(n.cfg.AuthToken))
-	mac.Write([]byte(message))
-	expected := base64.StdEncoding.EncodeToString(mac.Sum(nil))
-	if !hmac.Equal([]byte(evt.Signature), []byte(expected)) {
-		return fmt.Errorf("invalid signature")
-	}
-	return nil
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1671,7 +1598,7 @@ func (n *BlockNode) handleManifests(w http.ResponseWriter, r *http.Request) {
 		}
 		if m.ResourceType == ResourceTypeVMOverlay && m.ResourceID != "" && m.ReplicationFactor > 0 {
 			n.saveOwnerMeta(m.ResourceID, ownerMetadata{ReplicationFactor: m.ReplicationFactor,
-				ManifestVersion: m.Version, HostPeerID: n.host.ID().String()})
+				ManifestVersion: m.Version})
 			if m.AllBlocks {
 				n.setHosted(r.Context(), &m)
 			} else {
@@ -1793,8 +1720,8 @@ func (n *BlockNode) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 			"lastReannounceAt": diag.LastReannounceAt,
 		},
 		"xor": map[string]interface{}{
-			"accepted": diag.XORAccepted,
-			"rejected": diag.XORRejected,
+			"accepted": diag.Accepted,
+			"rejected": diag.Rejected,
 		},
 		"bitswap": map[string]interface{}{
 			"received": recv,

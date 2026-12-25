@@ -18,8 +18,8 @@ import (
 //
 // Outdated blocks are deleted as soon as they are outdated (dropOutdated). Above
 // FullPercent a store takes no more blocks of other nodes' VMs; the next store in the
-// order gets them. It then frees space by deleting blocks that enough other stores
-// really hold, and never the copy that others rely on.
+// order gets them. It then also deletes blocks of its own node's VMs that enough other
+// stores really hold: that copy is not one of those that count.
 
 const (
 	FullPercent = 85
@@ -87,8 +87,8 @@ func (n *BlockNode) loadBlockSizes(ctx context.Context) error {
 	return nil
 }
 
-// runGC deletes blocks that enough stores ahead of this one hold, longest unused first.
-// Only stores ahead count: two stores can then never delete a block because of each other.
+// runGC deletes blocks of VMs on this node that enough other stores hold, longest unused
+// first. What it keeps for other nodes is handled by dropSpare.
 func (n *BlockNode) runGC(ctx context.Context) (freed int64) {
 	type block struct {
 		cid  string
@@ -105,36 +105,20 @@ func (n *BlockNode) runGC(ctx context.Context) (freed int64) {
 
 	stores := n.liveStores()
 	owners := n.owners.owners()
-	metas := make(map[string]ownerMetadata)
-	me := n.host.ID().String()
+	keepers := make(map[string][]store) // VM on this node → stores that keep its copies
+	copiesOf := make(map[string]int)
+	for _, vm := range n.guests.allVMs() {
+		if vm.Host == n.self().id {
+			keepers[vm.VMID] = front(n.guests.order(vm, stores), vm.Copies)
+			copiesOf[vm.VMID] = vm.Copies
+		}
+	}
 
 	// What each of them would have to hold.
 	ask := make(map[string][]string)
-	ahead := make(map[string]map[string][]store) // block → VM → stores that may stand in
 	for _, b := range all {
-		c, err := cid.Decode(b.cid)
-		if err != nil || len(owners[b.cid]) == 0 {
-			continue // nobody can say whether it is needed
-		}
-		ahead[b.cid] = make(map[string][]store)
 		for _, vmId := range owners[b.cid] {
-			meta, ok := metas[vmId]
-			if !ok {
-				meta, _ = n.loadOwnerMeta(vmId)
-				metas[vmId] = meta
-			}
-			var list []store
-			if meta.HostPeerID == "" {
-				// Unknown which copy is on the VM's own node and doesn't count: keep it.
-			} else if meta.HostPeerID == me {
-				for _, s := range stores { // this copy is not one of those that count
-					list = append(list, s)
-				}
-			} else {
-				list = storesAhead(n.key, stores, meta.HostPeerID, c)
-			}
-			ahead[b.cid][vmId] = list
-			for _, s := range list {
+			for _, s := range keepers[vmId] {
 				ask[s.id] = append(ask[s.id], b.cid)
 			}
 		}
@@ -164,15 +148,15 @@ func (n *BlockNode) runGC(ctx context.Context) (freed int64) {
 		if n.usedPercent() < FreeToPercent {
 			break
 		}
-		spare := len(ahead[b.cid]) > 0
-		for vmId, list := range ahead[b.cid] {
+		spare := len(owners[b.cid]) > 0 // or nobody can say whether it is needed
+		for _, vmId := range owners[b.cid] {
 			copies := 0
-			for _, s := range list {
+			for _, s := range keepers[vmId] {
 				if _, ok := holds[s.id][b.cid]; ok {
 					copies++
 				}
 			}
-			spare = spare && copies >= max(metas[vmId].ReplicationFactor, 1)
+			spare = spare && copiesOf[vmId] > 0 && copies >= copiesOf[vmId]
 		}
 		if !spare {
 			continue

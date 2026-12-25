@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -10,11 +11,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +49,10 @@ import (
 // libp2p proves the identity of both ends and encrypts everything. A guest list says which
 // identities are DeCloud's: the orchestrator issues one to every BlockStore and DHT VM.
 // Without a list, or without a token, nobody gets in.
+//
+// The list also says which VMs have copies, and which store speaks for each: the one on the
+// node that the orchestrator gave the VM to. What any other store claims about a VM is
+// ignored.
 
 var anyoneMay = map[string]bool{
 	"GET /version": true, "GET /health": true, "GET /health/mesh": true, "GET /stats": true,
@@ -85,46 +93,94 @@ func fromThisVM(r *http.Request) bool {
 // The guest list
 // ═══════════════════════════════════════════════════════════════════
 
-const (
-	GuestListFile = "guests.json"
-	// GuestListInterval: how long an identity that was taken off the list can stay.
-	GuestListInterval = 10 * time.Minute
-)
+const GuestListFile = "guests.json"
+
+// GuestListInterval: how long an identity that was taken off the list can stay. A variable
+// for the tests only.
+var GuestListInterval = 10 * time.Minute
 
 // guestListPause is the least time between two requests for the list: strangers who knock
 // must not turn into load on the orchestrator. A variable for the tests only.
 var guestListPause = 30 * time.Second
 
-// guestList decides which libp2p identities may connect. It is kept on the disk, so known
-// stores keep working together while the orchestrator is away.
+// guestAnswer is the list as the orchestrator sends it. The numbers mean something only
+// within one list.
+type guestAnswer struct {
+	PeerIDs []string     `json:"peerIds"`
+	Stores  []guestStore `json:"stores"`
+	VMs     []guestVM    `json:"vms"`
+}
+
+type guestStore struct {
+	PeerID string `json:"peerId"`
+	Owner  int    `json:"owner"`
+	Place  int    `json:"place"`
+}
+
+type guestVM struct {
+	VMID   string `json:"vmId"`
+	Host   string `json:"host"` // the store on the VM's own node
+	Copies int    `json:"copies"`
+	// Places where the customer's location rules allow copies. nil: anywhere, empty: nowhere.
+	Places []int `json:"places"`
+}
+
+func (vm guestVM) allows(s guestStore) bool {
+	return vm.Places == nil || slices.Contains(vm.Places, s.Place)
+}
+
+// guestList decides which libp2p identities may connect, and knows the VMs. It is kept on
+// the disk, so known stores keep working together while the orchestrator is away.
 type guestList struct {
 	path   string
-	fetch  func(context.Context) ([]string, error)
+	fetch  func(context.Context) (guestAnswer, error)
 	mu     sync.RWMutex
 	ids    map[peer.ID]struct{}
+	stores map[string]guestStore
+	vms    map[string]guestVM
 	wanted chan struct{}
 }
 
 func newGuestList(cfg Config) *guestList {
 	g := &guestList{path: filepath.Join(cfg.StorageDir, GuestListFile), wanted: make(chan struct{}, 1),
-		fetch: func(ctx context.Context) ([]string, error) { return fetchGuests(ctx, cfg) }}
-	var saved []string
+		fetch: func(ctx context.Context) (guestAnswer, error) { return fetchGuests(ctx, cfg) }}
+	var saved guestAnswer
 	if data, err := os.ReadFile(g.path); err == nil && json.Unmarshal(data, &saved) == nil {
 		g.set(saved)
 	}
 	return g
 }
 
-func (g *guestList) set(list []string) {
-	ids := make(map[peer.ID]struct{}, len(list))
-	for _, s := range list {
+// set takes over a list and says whether anything about stores or VMs changed.
+func (g *guestList) set(list guestAnswer) (changed bool) {
+	ids := make(map[peer.ID]struct{}, len(list.PeerIDs))
+	for _, s := range list.PeerIDs {
 		if id, err := peer.Decode(s); err == nil {
 			ids[id] = struct{}{}
 		}
 	}
+	stores := make(map[string]guestStore, len(list.Stores))
+	for _, s := range list.Stores {
+		stores[s.PeerID] = s
+	}
+	vms := make(map[string]guestVM, len(list.VMs))
+	for _, vm := range list.VMs {
+		vm.Copies = max(vm.Copies, 1)
+		vms[vm.VMID] = vm
+	}
 	g.mu.Lock()
-	g.ids = ids
-	g.mu.Unlock()
+	defer g.mu.Unlock()
+	changed = !reflect.DeepEqual(g.stores, stores) || !reflect.DeepEqual(g.vms, vms)
+	g.ids, g.stores, g.vms = ids, stores, vms
+	return
+}
+
+// ask has the list fetched again soon.
+func (g *guestList) ask() {
+	select {
+	case g.wanted <- struct{}{}:
+	default:
+	}
 }
 
 // has says whether an identity is on the list. One that isn't may be new, so the list is
@@ -134,29 +190,48 @@ func (g *guestList) has(id peer.ID) bool {
 	_, ok := g.ids[id]
 	g.mu.RUnlock()
 	if !ok {
-		select {
-		case g.wanted <- struct{}{}:
-		default:
-		}
+		g.ask()
 	}
 	return ok
 }
 
-func (g *guestList) refresh(ctx context.Context) error {
-	list, err := g.fetch(ctx)
-	if err != nil {
-		return err
-	}
-	g.set(list)
-	data, _ := json.Marshal(list)
-	return writeFileAtomic(g.path, data)
+func (g *guestList) vm(id string) (guestVM, bool) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	vm, ok := g.vms[id]
+	return vm, ok
 }
 
-// keepFresh also ends the connections of those who are no longer on the list.
-func (g *guestList) keepFresh(ctx context.Context, h host.Host) {
+func (g *guestList) allVMs() []guestVM {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return slices.Collect(maps.Values(g.vms))
+}
+
+func (g *guestList) knowsStore(id string) bool {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	_, ok := g.stores[id]
+	return ok
+}
+
+func (g *guestList) refresh(ctx context.Context) (changed bool, err error) {
+	list, err := g.fetch(ctx)
+	if err != nil {
+		return false, err
+	}
+	data, _ := json.Marshal(list)
+	return g.set(list), writeFileAtomic(g.path, data)
+}
+
+// keepFresh also ends the connections of those who are no longer on the list. It calls
+// `fresh` after every answer.
+func (g *guestList) keepFresh(ctx context.Context, h host.Host, fresh func(changed bool)) {
 	for {
-		if err := g.refresh(ctx); err != nil {
+		if changed, err := g.refresh(ctx); err != nil {
 			log.Printf("Guest list: %v (the last one stays in use)", err)
+		} else {
+			fresh(changed)
 		}
 		for _, p := range h.Network().Peers() {
 			if !g.has(p) {
@@ -177,36 +252,61 @@ func (g *guestList) keepFresh(ctx context.Context, h host.Host) {
 	}
 }
 
-// fetchGuests asks the orchestrator, with the same proof as when the store joins.
-func fetchGuests(ctx context.Context, cfg Config) ([]string, error) {
+func fetchGuests(ctx context.Context, cfg Config) (list guestAnswer, err error) {
+	err = askOrchestrator(ctx, cfg, http.MethodGet, "guests", nil, &list)
+	if err == nil && len(list.PeerIDs) == 0 { // at least this store is on it
+		err = fmt.Errorf("orchestrator sent an empty list")
+	}
+	return
+}
+
+// dropDeletedVMs deletes what is kept for VMs that were deleted. That a VM is missing on the
+// list doesn't say so, therefore the orchestrator is asked about each.
+func (n *BlockNode) dropDeletedVMs(ctx context.Context) {
+	unlisted := slices.DeleteFunc(n.knownVMs(), func(id string) bool {
+		_, listed := n.guests.vm(id)
+		return listed
+	})
+	if len(unlisted) == 0 {
+		return
+	}
+	var deleted struct {
+		VMIDs []string `json:"vmIds"`
+	}
+	if err := askOrchestrator(ctx, n.cfg, http.MethodPost, "deleted-vms", unlisted, &deleted); err != nil {
+		log.Printf("Deleted VMs: %v", err)
+		return
+	}
+	for _, id := range deleted.VMIDs {
+		if slices.Contains(unlisted, id) {
+			n.deleteOwnerBlocks(ctx, id)
+		}
+	}
+}
+
+// askOrchestrator uses the same proof as when the store joins.
+func askOrchestrator(ctx context.Context, cfg Config, method, what string, question, answer any) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	query := url.Values{"nodeId": {cfg.NodeID}, "vmId": {cfg.VMID}}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.OrchestratorURL+"/api/blockstore/guests?"+query.Encode(), nil)
+	body, _ := json.Marshal(question)
+	req, err := http.NewRequestWithContext(ctx, method, cfg.OrchestratorURL+"/api/blockstore/"+what+"?"+query.Encode(), bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return err
 	}
+	req.Header.Set("Content-Type", "application/json")
 	mac := hmac.New(sha256.New, []byte(cfg.AuthToken))
 	mac.Write([]byte(cfg.NodeID + ":" + cfg.VMID))
 	req.Header.Set("X-BlockStore-Token", base64.StdEncoding.EncodeToString(mac.Sum(nil)))
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("orchestrator answered HTTP %d", resp.StatusCode)
+		return fmt.Errorf("orchestrator answered HTTP %d", resp.StatusCode)
 	}
-	var answer struct {
-		PeerIDs []string `json:"peerIds"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, MaxBlockBytes)).Decode(&answer); err != nil {
-		return nil, err
-	}
-	if len(answer.PeerIDs) == 0 { // at least this store is on it
-		return nil, fmt.Errorf("orchestrator sent an empty list")
-	}
-	return answer.PeerIDs, nil
+	return json.NewDecoder(io.LimitReader(resp.Body, MaxBlockBytes)).Decode(answer)
 }
 
 // libp2p asks these before and while a connection is made (connmgr.ConnectionGater).
