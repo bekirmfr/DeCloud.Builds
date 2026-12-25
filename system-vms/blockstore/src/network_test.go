@@ -473,7 +473,9 @@ func TestHealthDoesNotNeedTheDisk(t *testing.T) {
 	if code, body := s.post(t, "/blocks", block(1, "a")); code != http.StatusOK {
 		t.Fatalf("HTTP %d %s", code, body)
 	}
-	if err := os.RemoveAll(s.cfg.StorageDir); err != nil {
+	// Gone in one step: the store still writes there, so deleting the folder
+	// file by file could fail.
+	if err := os.Rename(s.cfg.StorageDir, s.cfg.StorageDir+".gone"); err != nil {
 		t.Fatal(err)
 	}
 	w := httptest.NewRecorder()
