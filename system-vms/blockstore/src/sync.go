@@ -3,12 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
-	"net/url"
 	"slices"
 	"sync"
 	"time"
@@ -24,8 +23,8 @@ import (
 // Every SyncInterval, and when a store joins or leaves, each store looks at the VMs it
 // has to keep: it reads the block lists of the VM's own store and of the others that keep
 // it, fetches what it lacks, and deletes what a VM no longer needs or others keep instead.
-// A new block is also announced on the new-blocks topic, so it usually
-// arrives before the next round. Whatever goes wrong with a block, the next round
+// The store of a VM's own node also tells the ones that keep it about a new version, so it
+// usually arrives before the next round. Whatever goes wrong with a block, the next round
 // tries it again: there is nothing to retry or repair in between.
 
 // SyncInterval is a variable for the tests only.
@@ -49,11 +48,12 @@ type fetchQueue struct {
 	mu     sync.Mutex
 	jobs   []fetchJob
 	known  map[string]struct{} // waiting or being fetched
+	open   map[string]int      // VM → how many of its blocks are
 	signal chan struct{}
 }
 
 func newFetchQueue() *fetchQueue {
-	return &fetchQueue{known: make(map[string]struct{}), signal: make(chan struct{}, 1)}
+	return &fetchQueue{known: make(map[string]struct{}), open: make(map[string]int), signal: make(chan struct{}, 1)}
 }
 
 func (q *fetchQueue) add(j fetchJob) {
@@ -63,6 +63,7 @@ func (q *fetchQueue) add(j fetchJob) {
 		return
 	}
 	q.known[j.c.KeyString()] = struct{}{}
+	q.open[j.vmId]++
 	q.jobs = append(q.jobs, j)
 	q.wake()
 }
@@ -95,10 +96,20 @@ func (q *fetchQueue) next(ctx context.Context) (fetchJob, bool) {
 	}
 }
 
-func (q *fetchQueue) done(j fetchJob) {
+// done says whether that was the last block of its VM.
+func (q *fetchQueue) done(j fetchJob) (last bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	return q.drop(j)
+}
+
+func (q *fetchQueue) drop(j fetchJob) (last bool) {
 	delete(q.known, j.c.KeyString())
+	if q.open[j.vmId]--; q.open[j.vmId] > 0 {
+		return false
+	}
+	delete(q.open, j.vmId)
+	return true
 }
 
 // keepOnly drops waiting blocks of a VM that are no longer wanted.
@@ -110,7 +121,7 @@ func (q *fetchQueue) keepOnly(vmId string, wanted map[string]struct{}) {
 		if _, ok := wanted[j.c.String()]; ok || j.vmId != vmId {
 			kept = append(kept, j)
 		} else {
-			delete(q.known, j.c.KeyString())
+			q.drop(j)
 		}
 	}
 	clear(q.jobs[len(kept):])
@@ -124,7 +135,9 @@ func (n *BlockNode) runFetchWorker(ctx context.Context) {
 			return
 		}
 		n.fetchBlock(ctx, j)
-		n.fetches.done(j)
+		if vm, ok := n.guests.vm(j.vmId); n.fetches.done(j) && ok {
+			n.sendNews(ctx, vm.VMID, []store{{id: vm.Host}}) // it can count now
+		}
 	}
 }
 
@@ -222,14 +235,6 @@ func (n *BlockNode) askStore(ctx context.Context, method, id, path string, body 
 	return askPeer(ctx, n.storeHTTP, method, "http://"+id+path, body, StallTimeout)
 }
 
-func (n *BlockNode) getJSON(ctx context.Context, id, path string, into any) error {
-	data, err := n.askStore(ctx, http.MethodGet, id, path, nil)
-	if err != nil {
-		return err
-	}
-	return json.Unmarshal(data, into)
-}
-
 // fetchFrom downloads a block from a store and checks its content against its id.
 func (n *BlockNode) fetchFrom(ctx context.Context, id string, c cid.Cid) (blocks.Block, error) {
 	data, err := n.askStore(ctx, http.MethodGet, id, "/blocks/"+c.String(), nil)
@@ -282,32 +287,6 @@ func (n *BlockNode) getBlock(w http.ResponseWriter, r *http.Request, c cid.Cid, 
 	writeSlowly(w, blk.RawData())
 }
 
-// ── new-blocks topic ─────────────────────────────────────────────────────────
-
-func (n *BlockNode) handleNewBlockAnnouncement(from string, ann NewBlockAnnouncement) {
-	c, err := cid.Decode(ann.CID)
-	if err != nil || ann.VMId == "" {
-		return
-	}
-	vm, ok := n.guests.vm(ann.VMId)
-	if !ok || vm.Host != from { // new here, or moved, or a false claim
-		n.guests.ask()
-		return
-	}
-	order := n.guests.order(vm, append(n.liveStores(), n.self()))
-	keep := needed(order, n.self().id, vm.Copies, func(string) bool { return false })
-	n.mu.Lock()
-	if keep {
-		n.diag.Accepted++
-	} else {
-		n.diag.Rejected++
-	}
-	n.mu.Unlock()
-	if keep {
-		n.fetches.add(fetchJob{c: c, vmId: vm.VMID, sources: []string{from}})
-	}
-}
-
 // ── Sync ─────────────────────────────────────────────────────────────────────
 
 func (n *BlockNode) requestSync() {
@@ -324,6 +303,16 @@ func (n *BlockNode) runSync(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-n.toLookAt.signal:
+			stores := append(n.liveStores(), n.self())
+			for _, id := range n.toLookAt.take() {
+				if vm, ok := n.guests.vm(id); ok {
+					n.lookAt(ctx, vm, stores)
+				} else {
+					n.guests.ask()
+				}
+			}
+			continue
 		case <-ticker.C:
 		case <-n.syncRequests:
 		}
@@ -341,21 +330,49 @@ func (n *BlockNode) syncAll(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if k, mine := n.syncVM(ctx, vm, stores); mine {
+		if k, mine := n.lookAt(ctx, vm, stores); mine {
 			vms++
 			queued += k
 		}
 	}
+	n.forgetLists()
 	if vms > 0 {
 		n.diagLog.Add("sync", map[string]interface{}{"stores": len(stores) - 1, "vms": vms, "queued": queued})
 	}
+}
+
+// lookAt does this store's part for a VM: count its copies, or keep one.
+func (n *BlockNode) lookAt(ctx context.Context, vm guestVM, stores []store) (queued int, mine bool) {
+	if vm.Host == n.self().id {
+		n.countCopies(ctx, vm, stores)
+		return 0, false
+	}
+	return n.syncVM(ctx, vm, stores)
+}
+
+// readLists asks stores for their lists of a VM. Those that don't answer, or have nothing
+// for it, are missing in the result.
+func (n *BlockNode) readLists(ctx context.Context, vmId string, from []store) map[string]ownerAnswer {
+	answers := make(map[string]ownerAnswer)
+	var mu sync.Mutex
+	forEach(from, func(s store) {
+		if s.id == n.self().id {
+			return
+		}
+		if a, err := n.readList(ctx, s.id, vmId); err == nil {
+			mu.Lock()
+			answers[s.id] = a
+			mu.Unlock()
+		}
+	})
+	return answers
 }
 
 // syncVM compares one VM's lists with what is here. Returns the number of blocks to fetch,
 // and whether this store has anything to do with the VM.
 func (n *BlockNode) syncVM(ctx context.Context, vm guestVM, stores []store) (queued int, mine bool) {
 	me := n.self().id
-	if vm.Host == me || !n.guests.knowsStore(me) {
+	if !n.guests.knowsStore(me) {
 		return 0, false
 	}
 	order := n.guests.order(vm, stores)
@@ -365,22 +382,10 @@ func (n *BlockNode) syncVM(ctx context.Context, vm guestVM, stores []store) (que
 		return 0, false
 	}
 
-	answers := make(map[string]ownerAnswer)
-	ask := func(list []store) {
-		var mu sync.Mutex
-		forEach(list, func(s store) {
-			var a ownerAnswer
-			if s.id != me && n.getJSON(ctx, s.id, "/owners/"+url.PathEscape(vm.VMID), &a) == nil {
-				mu.Lock()
-				answers[s.id] = a
-				mu.Unlock()
-			}
-		})
-	}
-	ask(append(slices.DeleteFunc(slices.Clone(stores), func(s store) bool { return s.id != vm.Host }), keepers...))
+	answers := n.readLists(ctx, vm.VMID, append(slices.DeleteFunc(slices.Clone(stores), func(s store) bool { return s.id != vm.Host }), keepers...))
 	host, hostUp := answers[vm.Host]
 	if !hostUp { // others may still have what the keepers lack
-		ask(order[len(keepers):])
+		maps.Copy(answers, n.readLists(ctx, vm.VMID, order[len(keepers):]))
 	}
 	if wasHere {
 		if !host.Hosting || host.Version <= hosted.Version {
@@ -395,11 +400,16 @@ func (n *BlockNode) syncVM(ctx context.Context, vm guestVM, stores []store) (que
 	upToDate := host.Hosting && host.Version >= meta.ManifestVersion
 	want := make(map[string]struct{})
 	if upToDate {
-		n.saveOwnerMeta(vm.VMID, ownerMetadata{ReplicationFactor: vm.Copies, ManifestVersion: host.Version})
+		meta.ReplicationFactor, meta.ManifestVersion = vm.Copies, host.Version
+		n.takeConfirmation(vm, host.Confirmation, &meta)
+		err := n.saveOwnerMeta(vm.VMID, meta)
+		if err != nil {
+			log.Printf("owner meta: VM %s: %v", vm.VMID, err)
+		}
 		for _, c := range host.CIDs {
 			want[c] = struct{}{}
 		}
-		if host.Complete {
+		if host.Complete && err == nil { // not before the confirmation of what stays is safe
 			n.deleteMu.Lock()
 			n.dropOutdated(ctx, vm.VMID, host.CIDs, host.Older)
 			n.deleteMu.Unlock()
@@ -459,6 +469,9 @@ func (n *BlockNode) syncVM(ctx context.Context, vm guestVM, stores []store) (que
 	}
 	// Where the location rules allow fewer stores than copies, these are all there can be.
 	n.dropSpare(ctx, vm.VMID, min(vm.Copies, len(order)), isNeeded, kept)
+	if upToDate && len(jobs) == 0 && host.Confirmation.read().Version < host.Version {
+		n.sendNews(ctx, vm.VMID, []store{{id: vm.Host}}) // it can count now
+	}
 	return len(jobs), true
 }
 

@@ -6,8 +6,11 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -169,6 +172,8 @@ type ownerMetadata struct {
 	ReplicationFactor int       `json:"replicationFactor"`
 	ManifestVersion   int       `json:"manifestVersion"`
 	LastUpdated       time.Time `json:"lastUpdated"`
+	// Confirmation is the newest one from the VM's own store.
+	Confirmation *signedConfirmation `json:"confirmation,omitempty"`
 }
 
 func (n *BlockNode) metaPath(vmId string) string {
@@ -183,16 +188,14 @@ func (n *BlockNode) loadOwnerMeta(vmId string) (meta ownerMetadata, ok bool) {
 	return meta, true
 }
 
-func (n *BlockNode) saveOwnerMeta(vmId string, meta ownerMetadata) {
-	if old, ok := n.loadOwnerMeta(vmId); vmId == "" || (ok && old.ReplicationFactor == meta.ReplicationFactor &&
-		old.ManifestVersion == meta.ManifestVersion) {
-		return
+func (n *BlockNode) saveOwnerMeta(vmId string, meta ownerMetadata) error {
+	old, ok := n.loadOwnerMeta(vmId)
+	if meta.LastUpdated = old.LastUpdated; vmId == "" || ok && reflect.DeepEqual(old, meta) {
+		return nil
 	}
 	meta.LastUpdated = time.Now().UTC()
 	data, _ := json.Marshal(meta)
-	if err := writeFileAtomic(n.metaPath(vmId), data); err != nil {
-		log.Printf("owner meta: VM %s: %v", vmId, err)
-	}
+	return writeFileAtomic(n.metaPath(vmId), data)
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -205,21 +208,28 @@ type hostedVM struct {
 	Version int `json:"version"`
 	// FirstVersion is the first one whose list is known here.
 	FirstVersion int `json:"firstVersion"`
-	// ConfirmedVersion is the one a lost VM is rebuilt from: 0 if there is none, nil if
-	// the node agent could not find out.
+	// ConfirmedVersion is the one that the orchestrator would rebuild the VM from: 0 if
+	// there is none, nil if the node agent could not find out.
 	ConfirmedVersion *int `json:"confirmedVersion"`
 	// LastVersion: block → the newest version that uses it.
 	LastVersion map[string]int `json:"lastVersion"`
+	// Confirmation is the newest one of this store, see confirm.go.
+	Confirmation *signedConfirmation `json:"confirmation,omitempty"`
+	// Of the current version:
+	Lists       []string `json:"lists,omitempty"`
+	BlockSizeKB int      `json:"blockSizeKb,omitempty"`
+	TotalBytes  int64    `json:"totalBytes,omitempty"`
+
+	announced int // version that the stores with the copies were told about
 }
 
-// update takes over the block list of a new version, and forgets blocks that no version
-// needs any more.
-func (h *hostedVM) update(version int, confirmed *int, cids []string) {
+// update takes over the block list of a new version. False: it is of no use.
+func (h *hostedVM) update(version int, confirmed *int, cids []string) bool {
 	if version < h.Version {
 		if confirmed == nil {
-			return // the node agent lost count and can't reach the orchestrator to continue it
+			return false // the node agent lost count and can't reach the orchestrator to continue it
 		}
-		h.LastVersion = nil
+		h.LastVersion, h.Confirmation = nil, nil
 	}
 	if h.LastVersion == nil {
 		h.LastVersion = make(map[string]int, len(cids))
@@ -229,12 +239,32 @@ func (h *hostedVM) update(version int, confirmed *int, cids []string) {
 	for _, c := range cids {
 		h.LastVersion[c] = max(h.LastVersion[c], version)
 	}
-	if !h.complete() {
+	return true
+}
+
+// oldest returns the oldest version that a rebuild can ask for, 0 if none is confirmed. Not
+// known while the orchestrator's own word counts and nobody could ask it.
+func (h *hostedVM) oldest(storesConfirm bool) (version int, known bool) {
+	own := h.Confirmation.read()
+	version = own.Version
+	// Without its lists the orchestrator can't use a confirmation that it didn't witness.
+	if h.ConfirmedVersion == nil && (!storesConfirm || len(own.Lists) == 0) {
+		return 0, false
+	}
+	if c := h.ConfirmedVersion; c != nil && *c > 0 && (version == 0 || *c < version) {
+		version = *c
+	}
+	return version, true
+}
+
+// forget drops blocks that no version needs any more.
+func (h *hostedVM) forget(storesConfirm bool) {
+	if !h.complete(storesConfirm) {
 		return
 	}
-	oldest := *confirmed
+	oldest, _ := h.oldest(storesConfirm)
 	if oldest == 0 {
-		oldest = version - 1 // the orchestrator may be confirming it right now
+		oldest = h.Version - 1 // someone may be confirming it right now
 	}
 	for c, v := range h.LastVersion {
 		if v < oldest {
@@ -246,12 +276,9 @@ func (h *hostedVM) update(version int, confirmed *int, cids []string) {
 // complete: the lists cover everything a rebuild can ask for, so other blocks of this VM
 // are outdated. Not so while the confirmed version is older than the first list: its
 // blocks are not known here then.
-func (h *hostedVM) complete() bool {
-	if h.ConfirmedVersion == nil {
-		return false
-	}
-	c := *h.ConfirmedVersion
-	return c >= h.FirstVersion || (c == 0 && h.Version > h.FirstVersion)
+func (h *hostedVM) complete(storesConfirm bool) bool {
+	c, known := h.oldest(storesConfirm)
+	return known && (c >= h.FirstVersion || c == 0 && h.Version > h.FirstVersion)
 }
 
 // blocks returns those of the current version, and older ones that are still needed.
@@ -296,17 +323,28 @@ func (n *BlockNode) setHosted(ctx context.Context, m *ResourceManifest) {
 		h = &hostedVM{}
 		n.hosted[m.ResourceID] = h
 	}
-	h.update(m.Version, m.ConfirmedVersion, m.ChunkCIDs)
-	data, _ := json.Marshal(h)
-	current, older := h.blocks()
-	complete := h.complete()
-	n.hostedMu.Unlock()
-
-	if err := writeFileAtomic(n.hostedPath(m.ResourceID), data); err != nil {
+	if h.update(m.Version, m.ConfirmedVersion, append(slices.Clone(m.ChunkCIDs), m.Lists...)) {
+		h.Lists, h.BlockSizeKB, h.TotalBytes = m.Lists, m.BlockSizeKB, m.TotalBytes
+	}
+	if err := n.saveHosted(m.ResourceID, h); err != nil {
 		log.Printf("hosted VMs: VM %s: %v", m.ResourceID, err)
 	}
-	if complete {
-		n.dropOutdated(ctx, m.ResourceID, current, older)
+	n.hostedMu.Unlock()
+	n.dropOutdatedHosted(ctx, m.ResourceID)
+	n.toLookAt.add(m.ResourceID)
+}
+
+// saveHosted: the caller holds hostedMu.
+func (n *BlockNode) saveHosted(vmId string, h *hostedVM) error {
+	h.forget(n.guests.doStoresConfirm())
+	data, _ := json.Marshal(h)
+	return writeFileAtomic(n.hostedPath(vmId), data)
+}
+
+// dropOutdatedHosted: the caller holds deleteMu.
+func (n *BlockNode) dropOutdatedHosted(ctx context.Context, vmId string) {
+	if a, ok := n.hostedAnswer(vmId); ok && a.Complete {
+		n.dropOutdated(ctx, vmId, a.CIDs, a.Older)
 	}
 }
 
@@ -318,7 +356,7 @@ func (n *BlockNode) hostedAnswer(vmId string) (a ownerAnswer, ok bool) {
 	if !ok {
 		return
 	}
-	a = ownerAnswer{VMId: vmId, Hosting: true, Complete: h.complete(), Version: h.Version}
+	a = ownerAnswer{VMId: vmId, Hosting: true, Complete: h.complete(n.guests.doStoresConfirm()), Version: h.Version, Confirmation: h.Confirmation}
 	a.CIDs, a.Older = h.blocks()
 	return a, true
 }
@@ -509,6 +547,15 @@ type ownerAnswer struct {
 	Older             []string `json:"older,omitempty"`    // of earlier versions, still needed
 	Version           int      `json:"version,omitempty"`
 	ReplicationFactor int      `json:"replicationFactor,omitempty"`
+	// Confirmation: the newest one of the VM's own store.
+	Confirmation *signedConfirmation `json:"confirmation,omitempty"`
+
+	// For a reader who asked for changes, see lists.go.
+	List    string   `json:"list,omitempty"`
+	State   int      `json:"state,omitempty"`
+	Changes bool     `json:"changes,omitempty"` // the lists contain only what is new
+	Gone    []string `json:"gone,omitempty"`
+	Sum     string   `json:"sum,omitempty"`
 }
 
 // ── GET|DELETE /owners/{vmId} ────────────────────────────────────────────────
@@ -521,7 +568,7 @@ func (n *BlockNode) handleOwnerOps(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		n.getOwner(w, vmId)
+		n.getOwner(w, vmId, r.URL.Query())
 	case http.MethodDelete:
 		n.deleteOwnerBlocks(r.Context(), vmId)
 		w.WriteHeader(http.StatusNoContent)
@@ -530,17 +577,20 @@ func (n *BlockNode) handleOwnerOps(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (n *BlockNode) getOwner(w http.ResponseWriter, vmId string) {
+func (n *BlockNode) getOwner(w http.ResponseWriter, vmId string, query url.Values) {
 	meta, _ := n.loadOwnerMeta(vmId)
 	answer, hosting := n.hostedAnswer(vmId)
 	if !hosting {
-		answer = ownerAnswer{VMId: vmId, CIDs: n.owners.list(vmId), Spare: n.spareBlocks(vmId), Version: meta.ManifestVersion}
+		answer = ownerAnswer{VMId: vmId, CIDs: n.owners.list(vmId), Spare: n.spareBlocks(vmId), Version: meta.ManifestVersion, Confirmation: meta.Confirmation}
 		if len(answer.CIDs) == 0 {
 			http.Error(w, "vmId not found", http.StatusNotFound)
 			return
 		}
 	}
 	answer.ReplicationFactor = meta.ReplicationFactor
+	if query.Has("list") {
+		n.answerChanges(query, &answer)
+	}
 	data, _ := json.Marshal(answer)
 	w.Header().Set("Content-Type", "application/json")
 	writeSlowly(w, data)

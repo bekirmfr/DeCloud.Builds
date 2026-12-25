@@ -46,7 +46,7 @@
         .ev-error  .ev-name { color: var(--danger); }
         .ev-warn   .ev-name { color: var(--warning); }
         .ev-info   .ev-name { color: var(--info, #00a8ff); }
-        .ev-gossip .ev-name { color: #a78bfa; }
+        .ev-news .ev-name { color: #a78bfa; }
         .empty-state-inline { text-align: center; color: var(--text-muted); padding: 1.5rem; font-size: 0.8rem; }
 
         /* ── Export modal ── */
@@ -210,14 +210,14 @@
             </div>
             <div class="card-body">
                 <div class="diag-grid">
-                    <!-- GossipSub -->
+                    <!-- News -->
                     <div class="diag-block">
-                        <div class="diag-block-title">&#x1f4e8; GossipSub</div>
-                        <div class="diag-row"><span class="diag-key">Topics</span>       <span class="diag-val" id="diag-gs-topics">—</span></div>
-                        <div class="diag-row"><span class="diag-key">Published</span>    <span class="diag-val" id="diag-gs-published">—</span></div>
-                        <div class="diag-row"><span class="diag-key">Received</span>     <span class="diag-val" id="diag-gs-received">—</span></div>
-                        <div class="diag-row"><span class="diag-key">Last TX</span>      <span class="diag-val" id="diag-gs-last-tx">—</span></div>
-                        <div class="diag-row"><span class="diag-key">Last RX</span>      <span class="diag-val" id="diag-gs-last-rx">—</span></div>
+                        <div class="diag-block-title">&#x1f4e8; News between stores</div>
+                        <div class="diag-row"><span class="diag-key">Sent</span>         <span class="diag-val" id="diag-news-sent">—</span></div>
+                        <div class="diag-row"><span class="diag-key">Received</span>     <span class="diag-val" id="diag-news-received">—</span></div>
+                        <div class="diag-row"><span class="diag-key">Last sent</span>    <span class="diag-val" id="diag-news-last-tx">—</span></div>
+                        <div class="diag-row"><span class="diag-key">Last received</span> <span class="diag-val" id="diag-news-last-rx">—</span></div>
+                        <div class="diag-row"><span class="diag-key">Lists read</span>   <span class="diag-val" id="diag-news-lists">—</span></div>
                     </div>
                     <!-- DHT Announce -->
                     <div class="diag-block">
@@ -226,13 +226,6 @@
                         <div class="diag-row"><span class="diag-key">Failed</span>       <span class="diag-val err" id="diag-dht-fail">—</span></div>
                         <div class="diag-row"><span class="diag-key">Last at</span>      <span class="diag-val" id="diag-dht-last">—</span></div>
                         <div class="diag-row"><span class="diag-key">Reannounces</span> <span class="diag-val" id="diag-dht-reannounce">—</span></div>
-                    </div>
-                    <!-- XOR Decisions -->
-                    <div class="diag-block">
-                        <div class="diag-block-title">&#x2220; XOR Pull Decisions</div>
-                        <div class="diag-row"><span class="diag-key">Accepted</span>  <span class="diag-val ok"  id="diag-xor-accepted">—</span></div>
-                        <div class="diag-row"><span class="diag-key">Rejected</span>  <span class="diag-val" id="diag-xor-rejected">—</span></div>
-                        <div class="diag-row"><span class="diag-key">Accept rate</span> <span class="diag-val" id="diag-xor-rate">—</span></div>
                     </div>
                     <!-- Bitswap -->
                     <div class="diag-block">
@@ -255,7 +248,7 @@
         <section class="card" style="margin-top: 1.5rem;">
             <div class="card-header">
                 <h2 class="card-title">&#x1f517; Replication Chain</h2>
-                <span style="font-size:0.72rem;color:var(--text-muted)">Local write → DHT announce → GossipSub → Remote pull → Bitswap</span>
+                <span style="font-size:0.72rem;color:var(--text-muted)">Local write → DHT announce → News to the stores with the copies → Copy</span>
             </div>
             <div class="card-body">
                 <div class="chain-wrap" id="replication-chain">

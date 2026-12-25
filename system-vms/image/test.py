@@ -372,9 +372,13 @@ class Blocks:
         self.confirmed[name] = hashlib.sha256(data).hexdigest()
 
     def write_many(self, vm: Vm, count: int, size: int):
-        with ThreadPoolExecutor(8) as pool:
-            for _ in pool.map(lambda _: self.write(vm, size), range(count)):
-                pass
+        try:
+            with ThreadPoolExecutor(8) as pool:
+                for _ in pool.map(lambda _: self.write(vm, size), range(count)):
+                    pass
+        except OSError as e:
+            time.sleep(10)  # init starts a program again that ended
+            raise AssertionError(f"the store broke off: {e}\n--- console ---\n{vm.log.read_text(errors='replace')[-4000:]}") from e
 
     def write_until_power_cut(self, vm: Vm):
         def writer():

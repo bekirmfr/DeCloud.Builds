@@ -40,6 +40,8 @@ type testOrchestrator struct {
 	stores  []guestStore
 	vms     map[string]guestVM
 	deleted []string
+	confirm bool // the stores' own confirmations count
+	away    bool
 }
 
 var orchestrator = func() *testOrchestrator {
@@ -47,9 +49,13 @@ var orchestrator = func() *testOrchestrator {
 	o.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		o.mu.Lock()
 		defer o.mu.Unlock()
+		if o.away {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		switch r.Method + " " + r.URL.Path {
 		case "GET /api/blockstore/guests":
-			answer := guestAnswer{Stores: o.stores}
+			answer := guestAnswer{Stores: o.stores, StoresConfirm: o.confirm}
 			for _, s := range o.stores {
 				answer.PeerIDs = append(answer.PeerIDs, s.PeerID)
 			}
@@ -170,7 +176,7 @@ func launchStore(t *testing.T, cfg Config, uninvited bool, peers ...*testStore) 
 		t.Fatal(err)
 	}
 	s := &testStore{BlockNode: n, url: fmt.Sprintf("http://127.0.0.1:%d", cfg.APIPort)}
-	s.stop = func() { cancel(); n.host.Close(); n.working.Wait() }
+	s.stop = func() { cancel(); n.host.Close(); n.working.Wait(); n.disk.Close() }
 	t.Cleanup(func() { s.stop() })
 	eventually(t, "HTTP API", func() string {
 		resp, err := http.Get(s.url + "/health")
@@ -266,9 +272,10 @@ func (s *testStore) report(t *testing.T, version, confirmed, copies int, disk []
 // claim: the same, whatever the orchestrator thinks of it.
 func (s *testStore) claim(t *testing.T, version, confirmed, copies int, disk [][]byte) {
 	t.Helper()
-	cids := make([]string, len(disk))
+	cids, places := make([]string, len(disk)), make(map[int64]string)
 	for i, data := range disk {
 		cids[i] = cidOf(data).String()
+		places[int64(i)*BlockSizeBytes] = cids[i]
 		if has, _ := s.bstore.Has(context.Background(), cidOf(data)); has {
 			continue
 		}
@@ -276,8 +283,13 @@ func (s *testStore) claim(t *testing.T, version, confirmed, copies int, disk [][
 			t.Fatalf("push: %d %s", status, answer)
 		}
 	}
+	orchestratorSays := &confirmed
+	if confirmed < 0 { // it is away
+		orchestratorSays = nil
+	}
 	body, _ := json.Marshal(ResourceManifest{RootCid: fmt.Sprintf("bafyreitest%06d", version), ResourceType: ResourceTypeVMOverlay,
-		ResourceID: testVM, Version: version, ChunkCIDs: cids, AllBlocks: true, ConfirmedVersion: &confirmed, ReplicationFactor: copies})
+		ResourceID: testVM, Version: version, ChunkCIDs: cids, AllBlocks: true, ConfirmedVersion: orchestratorSays, ReplicationFactor: copies,
+		ChunkMap: places, BlockSizeKB: 1024})
 	if status, answer := s.post(t, "/manifests", body); status != 200 {
 		t.Fatalf("manifest: %d %s", status, answer)
 	}

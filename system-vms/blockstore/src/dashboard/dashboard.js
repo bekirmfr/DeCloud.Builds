@@ -279,25 +279,18 @@ function renderDiagnostics() {
         return;
     }
 
-    // GossipSub
-    setText('diag-gs-received',  formatNum(d.gossipSub?.messagesReceived  || 0));
-    setText('diag-gs-published', formatNum(d.gossipSub?.messagesPublished || 0));
-    setText('diag-gs-topics',    (d.gossipSub?.topics || []).join(', ') || '—');
-    setText('diag-gs-last-rx',   d.gossipSub?.lastReceivedAt  ? timeAgo(d.gossipSub.lastReceivedAt)  : '—');
-    setText('diag-gs-last-tx',   d.gossipSub?.lastPublishedAt ? timeAgo(d.gossipSub.lastPublishedAt) : '—');
+    // News between stores
+    setText('diag-news-sent',     formatNum(d.news?.sent     || 0));
+    setText('diag-news-received', formatNum(d.news?.received || 0));
+    setText('diag-news-last-tx',  d.news?.sent     ? timeAgo(d.news.lastSentAt)     : '—');
+    setText('diag-news-last-rx',  d.news?.received ? timeAgo(d.news.lastReceivedAt) : '—');
+    setText('diag-news-lists',    formatBytes(d.news?.listBytes || 0));
 
     // DHT Announce
     setText('diag-dht-ok',   formatNum(d.dhtAnnounce?.success || 0));
     setText('diag-dht-fail', formatNum(d.dhtAnnounce?.fail    || 0));
     setText('diag-dht-last', d.dhtAnnounce?.lastAt ? timeAgo(d.dhtAnnounce.lastAt) : '—');
     setText('diag-dht-reannounce', formatNum(d.dhtAnnounce?.reannounceCount || 0));
-
-    // XOR
-    setText('diag-xor-accepted', formatNum(d.xor?.accepted || 0));
-    setText('diag-xor-rejected', formatNum(d.xor?.rejected || 0));
-    const total = (d.xor?.accepted || 0) + (d.xor?.rejected || 0);
-    const rate  = total > 0 ? ((d.xor.accepted / total) * 100).toFixed(0) + '%' : '—';
-    setText('diag-xor-rate', rate);
 
     // Bitswap
     setText('diag-bs-received', formatNum(d.bitswap?.received || 0));
@@ -316,7 +309,7 @@ function renderReplicationChain(d) {
     const chain = document.getElementById('replication-chain');
     if (!chain) return;
 
-    const gs  = d.gossipSub   || {};
+    const news = d.news       || {};
     const dht = d.dhtAnnounce || {};
     const bs  = d.bitswap     || {};
 
@@ -334,14 +327,14 @@ function renderReplicationChain(d) {
                 : `${formatNum(dht.success || 0)} announced`
         },
         {
-            label: 'GossipSub Publish',
-            ok: (gs.messagesPublished || 0) > 0,
-            detail: `${formatNum(gs.messagesPublished || 0)} published`
+            label: 'News sent',
+            ok: (news.sent || 0) > 0,
+            detail: `${formatNum(news.sent || 0)} sent`
         },
         {
-            label: 'GossipSub Receive',
-            ok: (gs.messagesReceived || 0) > 0,
-            detail: `${formatNum(gs.messagesReceived || 0)} received`
+            label: 'News received',
+            ok: (news.received || 0) > 0,
+            detail: `${formatNum(news.received || 0)} received`
         },
         {
             label: 'Bitswap Exchange',
@@ -393,7 +386,7 @@ function eventClass(event) {
     if (event.includes('fail') || event.includes('reject'))  return 'ev-error';
     if (event.includes('gc') || event.includes('evict'))     return 'ev-warn';
     if (event.includes('bitswap') || event.includes('dht'))  return 'ev-info';
-    if (event.includes('gossip'))                            return 'ev-gossip';
+    if (event.includes('news'))                              return 'ev-news';
     return 'ev-default';
 }
 
@@ -402,7 +395,7 @@ function eventIcon(event) {
     if (event.includes('reject'))   return '⊘';
     if (event.includes('gc'))       return '♻';
     if (event.includes('announce')) return '📡';
-    if (event.includes('gossip'))   return '📨';
+    if (event.includes('news'))     return '📨';
     if (event.includes('bitswap'))  return '⇄';
     if (event.includes('peer'))     return '🔗';
     if (event.includes('reannounce')) return '🔁';

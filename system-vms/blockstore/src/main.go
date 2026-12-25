@@ -6,13 +6,15 @@
 // Storage:  FlatFS (IPFS-compatible, content-addressed blocks)
 // Exchange: Bitswap (block fetching from network peers)
 // Routing:  Kademlia DHT client (provider record announce/lookup)
-// Events:   GossipSub subscription for `decloud/blockstore/new-blocks`
+// Events:   GossipSub for `decloud/blockstore/presence`
 // API:      HTTP on 0.0.0.0:{BLOCKSTORE_API_PORT}
 //
 // main.go       start-up, HTTP API, announcements
 // placement.go  which stores are alive, and which of them keeps a block
 // peers.go      who may do what, and how stores talk to each other
 // sync.go       getting the blocks this store has to keep
+// lists.go      block lists between stores: only what changed
+// confirm.go    counting copies, and signing that a version is safe
 // owners.go     which blocks belong to which VM, and which are outdated
 // space.go      how much room there is, and what may be deleted
 package main
@@ -66,7 +68,6 @@ import (
 var Version = "dev"
 
 const (
-	GossipSubTopic         = "decloud/blockstore/new-blocks"
 	GossipSubPresenceTopic = "decloud/blockstore/presence"
 	IdentityKeyFile        = "identity.key"
 	PeerIDFile             = "peer-id"
@@ -87,11 +88,11 @@ const (
 	// Diagnostics ring buffer capacity
 	diagLogCap = 300
 
-	// Worker pool size for GossipSub-triggered bitswap fetches.
+	// How many blocks are fetched at the same time.
 	// Fixed pool prevents goroutine explosion on large overlay bursts.
-	GossipSubFetchWorkers = 4
+	FetchWorkers = 4
 
-	// ReannounceWorkers is separate from GossipSubFetchWorkers.
+	// ReannounceWorkers is separate from FetchWorkers.
 	// DHT provides are lightweight Kademlia round-trips (no data transfer),
 	// so more concurrency is appropriate. Under relay stress, dhtProvide()
 	// naturally slows down — workers self-throttle via blocking calls.
@@ -164,18 +165,16 @@ func (l *DiagLog) Snapshot() []DiagEvent {
 
 // DiagCounters holds aggregate diagnostic counters for the /diagnostics endpoint.
 type DiagCounters struct {
-	// GossipSub
-	GossipSubReceived  int64     `json:"gossipSubReceived"`
-	GossipSubPublished int64     `json:"gossipSubPublished"`
-	LastGossipSubRxAt  time.Time `json:"lastGossipSubRxAt,omitempty"`
-	LastGossipSubTxAt  time.Time `json:"lastGossipSubTxAt,omitempty"`
+	// Between stores
+	NewsReceived       int64     `json:"newsReceived"`
+	NewsSent           int64     `json:"newsSent"`
+	LastNewsReceivedAt time.Time `json:"lastNewsReceivedAt,omitempty"`
+	LastNewsSentAt     time.Time `json:"lastNewsSentAt,omitempty"`
+	ListBytes          int64     `json:"listBytes"` // of block lists read from other stores
 	// DHT Announce
 	DHTAnnounceSuccess int64     `json:"dhtAnnounceSuccess"`
 	DHTAnnounceFail    int64     `json:"dhtAnnounceFail"`
 	LastAnnounceAt     time.Time `json:"lastAnnounceAt,omitempty"`
-	// New blocks that this store has to keep, or not. The dashboard knows the old names.
-	Accepted int64 `json:"xorAccepted"`
-	Rejected int64 `json:"xorRejected"`
 	// GC
 	GCRunCount      int64 `json:"gcRunCount"`
 	GCBlocksEvicted int64 `json:"gcBlocksEvicted"`
@@ -223,9 +222,7 @@ type ResourceManifest struct {
 	ShardMeta     *ShardMetadata `json:"shardMeta,omitempty"`
 	RegisteredAt  time.Time      `json:"registeredAt"`
 	UpdatedAt     time.Time      `json:"updatedAt"`
-	// ReplicationFactor is the per-VM RF policy. Carried from the daemon's
-	// POST /manifests so the blockstore can persist it locally (owners/{vmId}.meta)
-	// and include it in subsequent new-blocks GossipSub announcements. 0 = unset
+	// ReplicationFactor is the per-VM RF policy, kept in owners/{vmId}.meta. 0 = unset
 	// (ephemeral VM or pre-Phase-A daemon); omitted from JSON when zero.
 	ReplicationFactor int `json:"replicationFactor,omitempty"`
 	// AllBlocks: ChunkCIDs is the whole block list of the version. Earlier node agents
@@ -234,6 +231,11 @@ type ResourceManifest struct {
 	// ConfirmedVersion is the version the orchestrator would rebuild the VM from. 0 if
 	// there is none, absent if the node agent could not find out.
 	ConfirmedVersion *int `json:"confirmedVersion,omitempty"`
+	// ChunkMap says where on the disk each block belongs (in bytes). Node agents before
+	// that send only ChunkCIDs.
+	ChunkMap    map[int64]string `json:"chunkMap,omitempty"`
+	BlockSizeKB int              `json:"blockSizeKb,omitempty"`
+	Lists       []string         `json:"-"` // see keepLists
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -366,13 +368,13 @@ func splitPeers(s string) []string {
 // ═══════════════════════════════════════════════════════════════════
 
 type BlockNode struct {
-	cfg            Config
-	host           host.Host
-	dht            *dht.IpfsDHT
-	pubsub         *pubsub.PubSub
-	newBlocksTopic *pubsub.Topic
-	bstore         blockstore.Blockstore
-	bsExch         *bitswap.Bitswap
+	cfg    Config
+	host   host.Host
+	dht    *dht.IpfsDHT
+	pubsub *pubsub.PubSub
+	bstore blockstore.Blockstore
+	disk   io.Closer // under bstore; it goes on writing its files until it is closed
+	bsExch *bitswap.Bitswap
 
 	// deleteMu: held for writing while blocks are chosen and deleted, for reading while
 	// one is stored and noted as needed. Otherwise a block could be deleted because an
@@ -392,6 +394,10 @@ type BlockNode struct {
 	spareMu sync.Mutex
 	spare   map[string]map[string]struct{} // VM → blocks that may be deleted, see dropSpare
 
+	listsMu    sync.Mutex
+	ownLists   map[string]*ownList  // VM → what other stores were told, see lists.go
+	knownLists map[string]knownList // store/VM → what it told
+
 	guests    *guestList
 	storeHTTP *http.Client // talks to other stores, see peers.go
 
@@ -400,6 +406,7 @@ type BlockNode struct {
 
 	fetches      *fetchQueue
 	syncRequests chan struct{}
+	toLookAt     *vmSet         // VMs that something happened to
 	working      sync.WaitGroup // what changes blocks in the background
 
 	// Manifest registry
@@ -526,15 +533,12 @@ func (n *BlockNode) start(ctx context.Context) error {
 	n.connectBootstrapPeers(ctx)
 	go n.reannounceExistingBlocks(ctx)
 
-	if err := n.startGossipSubSubscription(ctx); err != nil {
-		log.Printf("Warning: GossipSub subscription failed: %v", err)
-	}
 	if err := n.startPresence(ctx); err != nil {
 		return fmt.Errorf("join the presence topic: %w", err)
 	}
 	n.working.Go(func() { n.runSync(ctx) })
 	n.startHTTPServer(ctx)
-	for i := 0; i < GossipSubFetchWorkers; i++ {
+	for i := 0; i < FetchWorkers; i++ {
 		n.working.Go(func() { n.runFetchWorker(ctx) })
 	}
 	return nil
@@ -658,6 +662,7 @@ func setup(ctx context.Context, cfg Config) (*BlockNode, error) {
 		dht:          kadDHT,
 		pubsub:       ps,
 		bstore:       bs,
+		disk:         fds,
 		bsExch:       bsExch,
 		accessTimes:  make(map[string]time.Time),
 		blockSizes:   make(map[string]int64),
@@ -665,6 +670,9 @@ func setup(ctx context.Context, cfg Config) (*BlockNode, error) {
 		owners:       loadOwnerIndex(filepath.Join(cfg.StorageDir, OwnersSubdir)),
 		hosted:       loadHosted(filepath.Join(cfg.StorageDir, OwnersSubdir)),
 		spare:        make(map[string]map[string]struct{}),
+		ownLists:     make(map[string]*ownList),
+		knownLists:   make(map[string]knownList),
+		toLookAt:     newVMSet(),
 		stores:       make(map[string]store),
 		guests:       guests,
 		storeHTTP:    storeClient(h),
@@ -843,124 +851,6 @@ func (n *BlockNode) connectPeer(ctx context.Context, addr string) error {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// GossipSub — new-blocks subscription
-// ═══════════════════════════════════════════════════════════════════
-
-type NewBlockAnnouncement struct {
-	CID             string `json:"cid"`
-	Size            int64  `json:"size"`
-	SourceNodeID    string `json:"sourceNodeId"`
-	SourcePeerID    string `json:"sourcePeerId"`
-	VMId            string `json:"vmId,omitempty"`            // owner VM — set by publisher, used by receiver to build owner index
-	ManifestVersion int    `json:"manifestVersion,omitempty"` // lazysync version at publish time — receivers
-	// drop announcements where their local version
-	// already equals or exceeds this value, avoiding
-	// redundant pulls of blocks from stale cycles
-	// ReplicationFactor lets receivers persist the RF policy locally on first pull
-	// (owners/{vmId}.meta), so they can later participate in RF-aware self-healing
-	// (Phase B+) without round-tripping to the orchestrator. 0 = unset (publisher
-	// has no meta file yet, or pre-Phase-A peer). Omitted from JSON when zero.
-	ReplicationFactor int `json:"replicationFactor,omitempty"`
-}
-
-func (n *BlockNode) startGossipSubSubscription(ctx context.Context) error {
-	topic, err := n.pubsub.Join(GossipSubTopic)
-	if err == nil {
-		n.newBlocksTopic = topic
-	}
-	if err != nil {
-		return fmt.Errorf("join gossipsub topic: %w", err)
-	}
-	sub, err := topic.Subscribe()
-	if err != nil {
-		return fmt.Errorf("subscribe to topic: %w", err)
-	}
-	go func() {
-		log.Printf("Subscribed to GossipSub topic: %s", GossipSubTopic)
-		for {
-			msg, err := sub.Next(ctx)
-			if err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				log.Printf("GossipSub receive error: %v", err)
-				continue
-			}
-			if msg.ReceivedFrom == n.host.ID() {
-				continue
-			}
-			var ann NewBlockAnnouncement
-			if err := json.Unmarshal(msg.Data, &ann); err != nil {
-				continue
-			}
-
-			// Track receive in diagnostics
-			n.mu.Lock()
-			n.diag.GossipSubReceived++
-			n.diag.LastGossipSubRxAt = time.Now()
-			n.mu.Unlock()
-			n.diagLog.Add("gossipsub_receive", map[string]interface{}{
-				"cid":    cidShort(ann.CID),
-				"size":   ann.Size,
-				"source": cidShort(ann.SourceNodeID),
-			})
-
-			n.handleNewBlockAnnouncement(msg.GetFrom().String(), ann)
-		}
-	}()
-	return nil
-}
-
-// ═══════════════════════════════════════════════════════════════════
-// GossipSub — publisher
-// ═══════════════════════════════════════════════════════════════════
-
-func (n *BlockNode) publishNewBlock(c cid.Cid, size int64, ownerVMId string, manifestVersion int) {
-	topic := n.newBlocksTopic
-	if topic == nil {
-		return
-	}
-	// Look up RF from the local meta file. If absent (ephemeral, pre-Phase-A,
-	// or the publisher's daemon hasn't sent the first manifest yet) the field
-	// stays zero and `omitempty` drops it from the wire — backwards compatible.
-	var rf int
-	if meta, ok := n.loadOwnerMeta(ownerVMId); ok {
-		rf = meta.ReplicationFactor
-	}
-	ann := NewBlockAnnouncement{
-		CID:               c.String(),
-		Size:              size,
-		SourceNodeID:      n.cfg.NodeID,
-		SourcePeerID:      n.host.ID().String(),
-		VMId:              ownerVMId,
-		ManifestVersion:   manifestVersion,
-		ReplicationFactor: rf,
-	}
-	data, err := json.Marshal(ann)
-	if err != nil {
-		return
-	}
-	pubCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	pubErr := topic.Publish(pubCtx, data)
-	n.mu.Lock()
-	n.diag.GossipSubPublished++
-	n.diag.LastGossipSubTxAt = time.Now()
-	n.mu.Unlock()
-	if pubErr != nil {
-		n.diagLog.Add("gossipsub_publish_fail", map[string]interface{}{
-			"cid":   cidShort(c.String()),
-			"error": pubErr.Error(),
-		})
-	} else {
-		n.diagLog.Add("gossipsub_publish", map[string]interface{}{
-			"cid":  cidShort(c.String()),
-			"size": size,
-		})
-	}
-}
-
-// ═══════════════════════════════════════════════════════════════════
 // Announcing blocks to the DHT
 // ═══════════════════════════════════════════════════════════════════
 
@@ -1088,7 +978,7 @@ func (n *BlockNode) reannouncePass(ctx context.Context) {
 		return
 	}
 
-	queue := make(chan cid.Cid, GossipSubFetchWorkers)
+	queue := make(chan cid.Cid, FetchWorkers)
 	var wg sync.WaitGroup
 	for i := 0; i < ReannounceWorkers; i++ {
 		wg.Add(1)
@@ -1231,6 +1121,7 @@ func (n *BlockNode) api() http.Handler {
 	mux.HandleFunc("/owners/", n.handleOwnerOps)
 	mux.HandleFunc("/diagnostics", n.handleDiagnostics)
 	mux.HandleFunc("/confirmed/", n.handleConfirmed)
+	mux.HandleFunc("/confirmations", n.handleConfirmations)
 	return mux
 }
 
@@ -1474,9 +1365,6 @@ func (n *BlockNode) handleBlocks(w http.ResponseWriter, r *http.Request) {
 	}
 	n.announceToDHT(c)
 
-	// Broadcast via GossipSub (with diagnostics tracking inside publishNewBlock)
-	go n.publishNewBlock(c, int64(len(data)), owner, manifestVersion)
-
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{"cid": c.String()})
 }
@@ -1597,15 +1485,23 @@ func (n *BlockNode) handleManifests(w http.ResponseWriter, r *http.Request) {
 			m.ResourceType = ResourceTypeUnknown
 		}
 		if m.ResourceType == ResourceTypeVMOverlay && m.ResourceID != "" && m.ReplicationFactor > 0 {
-			n.saveOwnerMeta(m.ResourceID, ownerMetadata{ReplicationFactor: m.ReplicationFactor,
-				ManifestVersion: m.Version})
+			meta, _ := n.loadOwnerMeta(m.ResourceID)
+			meta.ReplicationFactor, meta.ManifestVersion = m.ReplicationFactor, m.Version
+			if err := n.saveOwnerMeta(m.ResourceID, meta); err != nil {
+				log.Printf("owner meta: VM %s: %v", m.ResourceID, err)
+			}
 			if m.AllBlocks {
+				if err := n.keepLists(r.Context(), &m); err != nil {
+					http.Error(w, fmt.Sprintf("store the block list: %v", err), http.StatusInternalServerError)
+					return
+				}
 				n.setHosted(r.Context(), &m)
 			} else {
 				n.forgetHosted(m.ResourceID) // an earlier node agent was installed again
 			}
 		}
 		m.ChunkCIDs = m.ChunkCIDs[max(0, len(m.ChunkCIDs)-50):] // for the dashboard
+		m.ChunkMap = nil
 
 		now := time.Now().UTC()
 		n.manifestsMu.Lock()
@@ -1706,11 +1602,14 @@ func (n *BlockNode) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 		"timestamp":      time.Now().UTC().Format(time.RFC3339),
 		"connectedPeers": len(peers),
 		"gossipSub": map[string]interface{}{
-			"topics":            topics,
-			"messagesReceived":  diag.GossipSubReceived,
-			"messagesPublished": diag.GossipSubPublished,
-			"lastReceivedAt":    diag.LastGossipSubRxAt,
-			"lastPublishedAt":   diag.LastGossipSubTxAt,
+			"topics": topics,
+		},
+		"news": map[string]interface{}{
+			"received":       diag.NewsReceived,
+			"sent":           diag.NewsSent,
+			"lastReceivedAt": diag.LastNewsReceivedAt,
+			"lastSentAt":     diag.LastNewsSentAt,
+			"listBytes":      diag.ListBytes,
 		},
 		"dhtAnnounce": map[string]interface{}{
 			"success":          diag.DHTAnnounceSuccess,
@@ -1718,10 +1617,6 @@ func (n *BlockNode) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 			"lastAt":           diag.LastAnnounceAt,
 			"reannounceCount":  diag.ReannounceCount,
 			"lastReannounceAt": diag.LastReannounceAt,
-		},
-		"xor": map[string]interface{}{
-			"accepted": diag.Accepted,
-			"rejected": diag.Rejected,
 		},
 		"bitswap": map[string]interface{}{
 			"received": recv,

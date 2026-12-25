@@ -43,7 +43,8 @@ import (
 //   the node of this store   everything on the HTTP API, with the store's auth token
 //   scripts and dashboard    what localMay lists; nothing more than anyone in a standalone
 //   in this VM               program, which has no scripts and serves the dashboard itself
-//   other stores             read lists and blocks, over libp2p (serveStores)
+//   other stores             read lists and blocks, and say that a VM has news, over libp2p
+//                            (serveStores)
 //   anyone                   what anyoneMay lists: nothing about a customer's data
 //
 // libp2p proves the identity of both ends and encrypts everything. A guest list says which
@@ -109,6 +110,9 @@ type guestAnswer struct {
 	PeerIDs []string     `json:"peerIds"`
 	Stores  []guestStore `json:"stores"`
 	VMs     []guestVM    `json:"vms"`
+	// StoresConfirm: before a rebuild, the orchestrator asks the stores for the newest
+	// confirmation. Until it does, the version that it confirmed itself has to stay.
+	StoresConfirm bool `json:"storesConfirm"`
 }
 
 type guestStore struct {
@@ -132,13 +136,14 @@ func (vm guestVM) allows(s guestStore) bool {
 // guestList decides which libp2p identities may connect, and knows the VMs. It is kept on
 // the disk, so known stores keep working together while the orchestrator is away.
 type guestList struct {
-	path   string
-	fetch  func(context.Context) (guestAnswer, error)
-	mu     sync.RWMutex
-	ids    map[peer.ID]struct{}
-	stores map[string]guestStore
-	vms    map[string]guestVM
-	wanted chan struct{}
+	path          string
+	fetch         func(context.Context) (guestAnswer, error)
+	mu            sync.RWMutex
+	ids           map[peer.ID]struct{}
+	stores        map[string]guestStore
+	vms           map[string]guestVM
+	storesConfirm bool
+	wanted        chan struct{}
 }
 
 func newGuestList(cfg Config) *guestList {
@@ -171,7 +176,7 @@ func (g *guestList) set(list guestAnswer) (changed bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	changed = !reflect.DeepEqual(g.stores, stores) || !reflect.DeepEqual(g.vms, vms)
-	g.ids, g.stores, g.vms = ids, stores, vms
+	g.ids, g.stores, g.vms, g.storesConfirm = ids, stores, vms, list.StoresConfirm
 	return
 }
 
@@ -206,6 +211,12 @@ func (g *guestList) allVMs() []guestVM {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	return slices.Collect(maps.Values(g.vms))
+}
+
+func (g *guestList) doStoresConfirm() bool {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.storesConfirm
 }
 
 func (g *guestList) knowsStore(id string) bool {
@@ -368,12 +379,13 @@ func storeClient(h host.Host) *http.Client {
 			defer cancel()
 			return gostream.Dial(ctx, h, id, storeProtocol)
 		},
-		MaxIdleConnsPerHost: GossipSubFetchWorkers,
+		MaxIdleConnsPerHost: FetchWorkers,
 		IdleConnTimeout:     90 * time.Second,
 	}}
 }
 
-// serveStores answers other stores. They only read, and only what is here.
+// serveStores answers other stores. They only read what is here, or have this store look at
+// a VM again.
 func (n *BlockNode) serveStores(ctx context.Context) error {
 	listener, err := gostream.Listen(n.host, storeProtocol)
 	if err != nil {
@@ -395,7 +407,9 @@ func (n *BlockNode) serveStores(ctx context.Context) error {
 func (n *BlockNode) answerStore(w http.ResponseWriter, r *http.Request) {
 	what := r.Method + " " + r.URL.Path
 	if vmId, ok := strings.CutPrefix(what, "GET /owners/"); ok {
-		n.getOwner(w, vmId)
+		n.getOwner(w, vmId, r.URL.Query())
+	} else if vmId, ok := strings.CutPrefix(what, "POST /news/"); ok {
+		n.getNews(w, r.RemoteAddr, vmId) // libp2p has proven this identity
 	} else if name, ok := strings.CutPrefix(what, "GET /blocks/"); ok {
 		c, err := cid.Decode(name)
 		if err != nil {
