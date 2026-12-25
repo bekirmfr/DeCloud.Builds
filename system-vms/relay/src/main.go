@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -122,7 +123,7 @@ func main() {
 	log.Printf("Relay is up as %s with %d known peers and %d port forwards",
 		id.tunnelIP(), len(saved.Peers), len(saved.Forwards))
 
-	failed := make(chan error, 3)
+	failed := make(chan error, 4)
 	api := newAPI(r)
 	for _, port := range []int{apiPort, webPort} {
 		// Listening here, not in serve, so that the announcement below is true.
@@ -134,6 +135,7 @@ func main() {
 	}
 	go announce(ctx, cfg, id, agent)
 	go func() { failed <- r.cleanupLoop(ctx) }()
+	go func() { failed <- checkSelf(ctx, fmt.Sprintf("http://127.0.0.1:%d/health", apiPort), 30*time.Second) }()
 
 	select {
 	case <-ctx.Done():
@@ -153,6 +155,24 @@ func serve(l net.Listener, h http.Handler) error {
 		MaxHeaderBytes:    16 << 10,
 	}
 	return srv.Serve(l)
+}
+
+// checkSelf asks for the relay's own health and returns once the answer is bad or
+// takes over 5 seconds. The program then ends and init starts it again, long
+// before the node agent would replace the VM. The other system VMs do the same.
+func checkSelf(ctx context.Context, url string, every time.Duration) error {
+	client := &http.Client{Timeout: 5 * time.Second}
+	for sleep(ctx, every) {
+		resp, err := client.Get(url)
+		if err != nil {
+			return fmt.Errorf("self-check: %w", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("self-check: %s", resp.Status)
+		}
+	}
+	return ctx.Err()
 }
 
 // sleep waits for d and reports false when ctx ended first.

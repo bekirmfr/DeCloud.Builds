@@ -251,3 +251,27 @@ func TestDashboardFilesMatchAssets(t *testing.T) {
 		}
 	}
 }
+
+func TestSelfCheckEndsAHangingRelay(t *testing.T) {
+	r, _, _ := newTestRelay(t)
+	srv := httptest.NewServer(newAPI(r))
+	defer srv.Close()
+	ended := make(chan error, 1)
+	go func() { ended <- checkSelf(t.Context(), srv.URL+"/health", 10*time.Millisecond) }()
+
+	select {
+	case err := <-ended:
+		t.Fatalf("a healthy relay ended: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	r.mu.Lock() // as if something never let go of it
+	defer r.mu.Unlock()
+	select {
+	case err := <-ended:
+		if err == nil {
+			t.Fatal("ended without a reason")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a hanging relay kept running")
+	}
+}

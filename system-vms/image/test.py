@@ -273,10 +273,26 @@ def test_dht(vm: Vm):
     ok(True, "a program that dies is started again")
 
     check_memory(vm, "DHT")
+    test_frozen_vm(vm, 5080)
 
     vm.ask("guest-shutdown", mode="powerdown")
     vm.qemu.wait(timeout=60)
     ok(True, "shuts down when asked")
+
+
+def boot_id(vm: Vm) -> str:
+    return vm.sh("cat /proc/sys/kernel/random/boot_id")[1]
+
+
+def test_frozen_vm(vm: Vm, port: int):
+    """Nothing in the VM runs any more, so nothing feeds the watchdog."""
+    first = boot_id(vm)
+    began = time.time()
+    vm.ask("guest-exec", path="/bin/sh", arg=["-c", "kill -STOP -1"])
+    vm.wait_for("freeze", lambda: vm.ask("guest-ping") is None)
+    vm.wait_for("restart by the watchdog", lambda: boot_id(vm) not in ("", first))
+    wait_until_healthy(vm, port)
+    ok(True, f"a frozen VM was back by itself after {time.time() - began:.0f} s")
 
 
 def relay_status(vm: Vm) -> dict:
@@ -320,10 +336,9 @@ ip link set {name} up"""], check=True)
 
     # As the watchdog does it: no shutdown, only the disk is left.
     before = relay_status(vm)["peer_count"]
-    boot = lambda: vm.sh("cat /proc/sys/kernel/random/boot_id")[1]
-    first = boot()
+    first = boot_id(vm)
     vm.ask("guest-exec", path="/sbin/reboot", arg=["-f"])
-    vm.wait_for("restart", lambda: boot() not in ("", first))
+    vm.wait_for("restart", lambda: boot_id(vm) not in ("", first))
     wait_until_healthy(vm, 8080)
     ok(relay_status(vm)["peer_count"] == before == RELAY_PEERS + 1, "all nodes are known again after a hard restart")
 
