@@ -373,6 +373,7 @@ type BlockNode struct {
 	dht    *dht.IpfsDHT
 	pubsub *pubsub.PubSub
 	bstore blockstore.Blockstore
+	disk   io.Closer // under bstore; it goes on writing its files until it is closed
 	bsExch *bitswap.Bitswap
 
 	// deleteMu: held for writing while blocks are chosen and deleted, for reading while
@@ -661,6 +662,7 @@ func setup(ctx context.Context, cfg Config) (*BlockNode, error) {
 		dht:          kadDHT,
 		pubsub:       ps,
 		bstore:       bs,
+		disk:         fds,
 		bsExch:       bsExch,
 		accessTimes:  make(map[string]time.Time),
 		blockSizes:   make(map[string]int64),

@@ -176,7 +176,7 @@ func launchStore(t *testing.T, cfg Config, uninvited bool, peers ...*testStore) 
 		t.Fatal(err)
 	}
 	s := &testStore{BlockNode: n, url: fmt.Sprintf("http://127.0.0.1:%d", cfg.APIPort)}
-	s.stop = func() { cancel(); n.host.Close(); n.working.Wait() }
+	s.stop = func() { cancel(); n.host.Close(); n.working.Wait(); n.disk.Close() }
 	t.Cleanup(func() { s.stop() })
 	eventually(t, "HTTP API", func() string {
 		resp, err := http.Get(s.url + "/health")
