@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - 'system-vms/blockstore/src/**'
+      - 'system-vms/blockstore/assets/dashboard.*' # the program embeds copies
+      - 'system-vms/mesh/**'
       - '.github/workflows/blockstore-tests.yml'
 
 permissions:

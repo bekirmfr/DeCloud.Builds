@@ -63,7 +63,7 @@ func (o *testOrchestrator) remove(id string) {
 }
 
 func idOf(t *testing.T, storageDir string) string {
-	priv, err := loadIdentity(storageDir)
+	priv, err := loadIdentity(Config{StorageDir: storageDir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -398,5 +398,22 @@ func TestConfirmedBlockIsOnDisk(t *testing.T) {
 		if pages.dirty+pages.writing > 0 {
 			t.Errorf("%s: %d pages are not on the disk yet", name, pages.dirty+pages.writing)
 		}
+	}
+}
+
+// A disk that doesn't answer must not make a store look dead.
+func TestHealthDoesNotNeedTheDisk(t *testing.T) {
+	s := startStore(t, Config{})
+	if code, body := s.post(t, "/blocks", block(1, "a")); code != http.StatusOK {
+		t.Fatalf("HTTP %d %s", code, body)
+	}
+	if err := os.RemoveAll(s.cfg.StorageDir); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	s.handleHealth(w, httptest.NewRequest(http.MethodGet, "/health", nil))
+	var health struct{ BlockCount int }
+	if err := json.Unmarshal(w.Body.Bytes(), &health); err != nil || health.BlockCount != 1 {
+		t.Errorf("health = %d %s", w.Code, w.Body)
 	}
 }

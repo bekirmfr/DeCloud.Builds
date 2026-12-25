@@ -22,7 +22,8 @@ ALPINE_SHA256=b1382140c8e6c1b83d2aa7a1e2f1ea96d049110e9e75f79ea64af63ec0fa5a53
 
 # bash and curl: the node agent's health checks run them inside the VM.
 # setpriv: starts the program without root's rights.
-PACKAGES="alpine-baselayout busybox bash curl ca-certificates-bundle qemu-guest-agent setpriv"
+# e2fsprogs: formats, repairs and enlarges the data disk (e2fsprogs-extra: resize2fs).
+PACKAGES="alpine-baselayout busybox bash curl ca-certificates-bundle qemu-guest-agent setpriv e2fsprogs e2fsprogs-extra"
 
 # The size the disk appears to have. Empty space takes no room in the image.
 # It must not be larger than the smallest system VM disk (DHT: 2 GB).

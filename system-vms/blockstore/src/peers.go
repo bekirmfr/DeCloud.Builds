@@ -37,8 +37,8 @@ import (
 // ═══════════════════════════════════════════════════════════════════
 //
 //   the node of this store   everything on the HTTP API, with the store's auth token
-//   scripts and dashboard    what localMay lists
-//   in this VM
+//   scripts and dashboard    what localMay lists; nothing more than anyone in a standalone
+//   in this VM               program, which has no scripts and serves the dashboard itself
 //   other stores             read lists and blocks, over libp2p (serveStores)
 //   anyone                   what anyoneMay lists: nothing about a customer's data
 //
@@ -61,7 +61,7 @@ var localMay = map[string]bool{
 func (n *BlockNode) guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		what := r.Method + " " + r.URL.Path
-		if anyoneMay[what] || localMay[what] && fromThisVM(r) || n.fromNode(r) {
+		if anyoneMay[what] || localMay[what] && !n.cfg.Standalone && fromThisVM(r) || n.fromNode(r) {
 			next.ServeHTTP(w, r)
 			return
 		}

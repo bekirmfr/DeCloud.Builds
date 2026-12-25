@@ -15,6 +15,9 @@ on:
     paths:
       - 'system-vms/image/**'
       - 'system-vms/relay/src/**'
+      - 'system-vms/dht/src/**'
+      - 'system-vms/blockstore/src/**'
+      - 'system-vms/mesh/**'
       - '.github/workflows/system-vm-image.yml'
   push:
     tags:
@@ -64,14 +67,15 @@ jobs:
         env:
           CGO_ENABLED: '0'
         run: |
-          for role in dht relay; do
+          for role in dht relay blockstore; do
             (cd system-vms/$role/src && go build -trimpath -ldflags='-s -w' -o "$RUNNER_TEMP/$role-node" .)
           done
 
       - name: Start it and run the node agent's checks
         run: |
           # As root, for real WireGuard connections to the relay.
-          sudo system-vms/image/test.py dist/system-vm-amd64.qcow2 "$RUNNER_TEMP/dht-node" "$RUNNER_TEMP/relay-node"
+          sudo BLOCKS=50000 system-vms/image/test.py dist/system-vm-amd64.qcow2 \
+            "$RUNNER_TEMP/dht-node" "$RUNNER_TEMP/relay-node" "$RUNNER_TEMP/blockstore-node"
 
       - name: Checksum
         working-directory: dist
