@@ -102,6 +102,15 @@ func (o *testOrchestrator) place(vmId string, on *testStore, copies int, only ..
 	o.deleted = slices.DeleteFunc(o.deleted, func(id string) bool { return id == vmId })
 }
 
+// move announces that the VM will move to the node of a store.
+func (o *testOrchestrator) move(vmId string, to *testStore, copies int) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	vm := o.vms[vmId]
+	vm.Next, vm.Copies = to.id(), copies
+	o.vms[vmId] = vm
+}
+
 func (o *testOrchestrator) unlist(vmId string, deleted bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()

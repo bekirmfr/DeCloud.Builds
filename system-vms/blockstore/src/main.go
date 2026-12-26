@@ -1121,6 +1121,7 @@ func (n *BlockNode) api() http.Handler {
 	mux.HandleFunc("/owners/", n.handleOwnerOps)
 	mux.HandleFunc("/diagnostics", n.handleDiagnostics)
 	mux.HandleFunc("/confirmed/", n.handleConfirmed)
+	mux.HandleFunc("POST /guests/refresh", n.handleGuestsRefresh)
 	mux.HandleFunc("/confirmations", n.handleConfirmations)
 	return mux
 }

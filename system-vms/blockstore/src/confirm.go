@@ -159,20 +159,32 @@ func (n *BlockNode) countCopies(ctx context.Context, vm guestVM, stores []store)
 		BlockSizeKB: h.BlockSizeKB, TotalBytes: h.TotalBytes, Host: vm.Host, Holders: make(map[string]int)}
 	announced := h.announced
 	h.announced = h.Version
+	toldNext := h.toldNext
+	h.toldNext = vm.Next
 	before := h.Confirmation.read()
 	n.hostedMu.Unlock()
 
 	order := n.guests.order(vm, stores)
-	keepers := front(order, vm.Copies)
-	answers := n.readLists(ctx, vm.VMID, keepers)
+	keepers := front(order, vm.copiesIn(order))
+	// The copy for the node that the VM is moving to becomes the VM itself, so it doesn't count
+	// as one of its copies, unless there can't be another.
+	counted, enough := order, vm.Copies
+	if vm.copiesIn(order) > vm.Copies {
+		if vm.Copies > 0 && len(order) > 1 {
+			counted = order[1:]
+		} else {
+			counted, enough = order[:1], 1
+		}
+	}
+	answers := n.readLists(ctx, vm.VMID, front(counted, enough))
 	copies := countHeld(current, answers, c.Holders)
-	c.Copies = vm.Copies
+	c.Copies = enough
 	for _, cidStr := range current {
 		c.Copies = min(c.Copies, copies[cidStr])
 	}
 	// Where there are fewer stores than copies, these are all there can be.
 	news := announced != c.Version
-	if c.Copies > 0 && c.Copies >= min(vm.Copies, len(order)) && len(current) > 0 &&
+	if c.Copies > 0 && c.Copies >= min(enough, len(counted)) && len(current) > 0 &&
 		(before.Version != c.Version || before.Copies != c.Copies || !maps.Equal(before.Holders, c.Holders)) {
 		if err := n.confirm(ctx, c, current); err != nil {
 			log.Printf("VM %s: version %d has its copies, but isn't confirmed: %v", vm.VMID, c.Version, err)
@@ -182,6 +194,8 @@ func (n *BlockNode) countCopies(ctx context.Context, vm guestVM, stores []store)
 	}
 	if news {
 		n.sendNews(ctx, vm.VMID, keepers)
+	} else if vm.Next != toldNext && vm.copiesIn(order) > vm.Copies {
+		n.sendNews(ctx, vm.VMID, order[:1]) // it may not know yet that the VM is coming
 	}
 }
 
