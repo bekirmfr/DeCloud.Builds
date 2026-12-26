@@ -127,6 +127,9 @@ type guestVM struct {
 	Copies int    `json:"copies"`
 	// Places where the customer's location rules allow copies. nil: anywhere, empty: nowhere.
 	Places []int `json:"places"`
+	// Next is the store on the node that the VM is moving to. It keeps a whole copy besides the
+	// others, also of a VM that otherwise has none.
+	Next string `json:"next"`
 }
 
 func (vm guestVM) allows(s guestStore) bool {
@@ -170,7 +173,9 @@ func (g *guestList) set(list guestAnswer) (changed bool) {
 	}
 	vms := make(map[string]guestVM, len(list.VMs))
 	for _, vm := range list.VMs {
-		vm.Copies = max(vm.Copies, 1)
+		if vm.Next == "" {
+			vm.Copies = max(vm.Copies, 1)
+		}
 		vms[vm.VMID] = vm
 	}
 	g.mu.Lock()
@@ -186,6 +191,12 @@ func (g *guestList) ask() {
 	case g.wanted <- struct{}{}:
 	default:
 	}
+}
+
+// handleGuestsRefresh: the node knows that the list has changed, such as when a VM is to move.
+func (n *BlockNode) handleGuestsRefresh(w http.ResponseWriter, _ *http.Request) {
+	n.guests.ask()
+	w.WriteHeader(http.StatusAccepted)
 }
 
 // has says whether an identity is on the list. One that isn't may be new, so the list is
