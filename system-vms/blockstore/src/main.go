@@ -55,6 +55,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/muxer/yamux"
 	"github.com/multiformats/go-multiaddr"
 	"github.com/multiformats/go-multihash"
 )
@@ -613,6 +614,7 @@ func setup(ctx context.Context, cfg Config) (*BlockNode, error) {
 		libp2p.Identity(priv),
 		libp2p.ConnectionGater(guests),
 		libp2p.ResourceManager(resources),
+		libp2p.Muxer(yamux.ID, patientMuxer()),
 	}
 
 	if cfg.AdvertiseIP != "" {

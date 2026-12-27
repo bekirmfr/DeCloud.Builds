@@ -32,6 +32,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
 	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
+	"github.com/libp2p/go-libp2p/p2p/muxer/yamux"
 	"github.com/libp2p/go-libp2p/p2p/net/gostream"
 	"github.com/multiformats/go-multiaddr"
 )
@@ -373,6 +374,15 @@ func roomForGuests() (network.ResourceManager, error) {
 	libp2p.SetDefaultServiceLimits(&defaults)
 	return rcmgr.NewResourceManager(rcmgr.NewFixedLimiter(limits.Build(defaults.AutoScale())),
 		rcmgr.WithLimitPerSubnet([]rcmgr.ConnLimitPerSubnet{{PrefixLength: 32, ConnCount: connsPerAddress}}, nil))
+}
+
+// patientMuxer gives a connection the same time as a transfer. By default it is cut when
+// the other end takes 10 seconds to answer. On a slow line the question waits behind the
+// blocks for longer than that, and all blocks on their way would have to start over.
+func patientMuxer() *yamux.Transport {
+	patient := *yamux.DefaultTransport
+	patient.ConnectionWriteTimeout = StallTimeout
+	return &patient
 }
 
 func storeClient(h host.Host) *http.Client {

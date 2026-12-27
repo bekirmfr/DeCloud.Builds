@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -276,4 +277,37 @@ func TestDownload(t *testing.T) {
 			t.Error("accepted")
 		}
 	})
+}
+
+// On a slow line the other end can take longer than yamux's own 10 seconds.
+func TestSlowLineKeepsConnection(t *testing.T) {
+	t.Parallel()
+	near, far := net.Pipe() // holds nothing: a write waits until the other end reads
+	conn, err := patientMuxer().NewConn(near, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	go func() {
+		if stream, err := conn.OpenStream(context.Background()); err == nil {
+			stream.Write([]byte("block"))
+		}
+	}()
+	time.Sleep(12 * time.Second)
+	if conn.IsClosed() {
+		t.Fatal("cut")
+	}
+	other, err := patientMuxer().NewConn(far, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	stream, err := other.AcceptStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 5)
+	if _, err := io.ReadFull(stream, got); err != nil || string(got) != "block" {
+		t.Errorf("got %q, %v", got, err)
+	}
 }
