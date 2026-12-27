@@ -145,7 +145,10 @@ func (n *BlockNode) liveStores() []store {
 // order returns the stores that may keep a copy of a VM, the first choice first. Not the
 // one on the VM's own node, which is lost together with the VM, and none that breaks the
 // customer's location rules. Stores of an owner who has one before them come last.
-func (g *guestList) order(vm guestVM, live []store) []store {
+//
+// The store that the VM is moving to comes before all, whatever the rules say: they are about
+// where the VM may be until then.
+func (g *guestList) order(vm guestVM, live []store) (order []store) {
 	type candidate struct {
 		store
 		owner int
@@ -159,6 +162,11 @@ func (g *guestList) order(vm guestVM, live []store) []store {
 	}
 	for _, s := range live {
 		known, ok := g.stores[s.id]
+		if ok && s.id == vm.Next && s.id != vm.Host {
+			s.full = false // nobody else can take its place
+			order = append(order, s)
+			continue
+		}
 		if ok && s.id != vm.Host && vm.allows(known) {
 			all = append(all, candidate{s, known.Owner, sha256.Sum256([]byte(vm.VMID + "/" + s.id))})
 		}
@@ -176,12 +184,24 @@ func (g *guestList) order(vm guestVM, live []store) []store {
 			first = append(first, c.store)
 		}
 	}
-	return append(first, sameOwner...)
+	return append(append(order, first...), sameOwner...)
+}
+
+// copiesIn returns how many copies there are to be, with the one for the node that the VM is
+// moving to if its store is there.
+func (vm guestVM) copiesIn(order []store) int {
+	if len(order) > 0 && order[0].id == vm.Next {
+		return vm.Copies + 1
+	}
+	return vm.Copies
 }
 
 // front returns the stores that keep the VM: up to the last of the first `copies` with
 // room. A full one among them keeps what it has, and the next ones take the rest.
 func front(order []store, copies int) []store {
+	if copies < 1 {
+		return nil
+	}
 	withRoom := 0
 	for i, s := range order {
 		if !s.full {

@@ -220,7 +220,8 @@ type hostedVM struct {
 	BlockSizeKB int      `json:"blockSizeKb,omitempty"`
 	TotalBytes  int64    `json:"totalBytes,omitempty"`
 
-	announced int // version that the stores with the copies were told about
+	announced int    // version that the stores with the copies were told about
+	toldNext  string // store that the VM is moving to, as it was told last
 }
 
 // update takes over the block list of a new version. False: it is of no use.

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"reflect"
 	"slices"
 	"testing"
@@ -84,6 +85,63 @@ func TestMovedVM(t *testing.T) {
 	if _, hosting := old.hostedAnswer(testVM); hosting {
 		t.Error("the old node still speaks for the VM")
 	}
+}
+
+// Before a VM moves, its new node gets a whole copy, whatever the order and the rules say.
+// The copies that it has already stay where they are.
+func TestMovingVM(t *testing.T) {
+	host, order := startOrdered(t, 5, 1)
+	orchestrator.letStoresConfirm(t, true)
+	keeper, target := order[0], order[3]
+	v1, v2 := disk(40, "one"), append(disk(40, "one")[:20], disk(40, "two")[20:]...)
+	orchestrator.place(testVM, host, 1, host, keeper)
+	host.report(t, 1, 0, 1, v1)
+	eventually(t, "first copy", func() string { return copies([]*testStore{keeper}, v1, 1, 1) })
+
+	orchestrator.move(testVM, target, 1)
+	host.claim(t, 2, 0, 1, v2)
+	both := []*testStore{keeper, target}
+	eventually(t, "the old and the new place have it", func() string { return copies(both, v2, 2, 2) })
+	if p := copies(order[1:3], v2, 0, 0); p != "" {
+		t.Error("others got it too: ", p)
+	}
+	eventually(t, "only the one that stays is confirmed", func() string {
+		a, _ := host.hostedAnswer(testVM)
+		c := a.Confirmation.read()
+		if all := c.Blocks + len(c.Lists); c.Version != 2 || c.Copies != 1 || len(c.Holders) != 1 || c.Holders[keeper.id()] != all {
+			return fmt.Sprintf("%+v", c)
+		}
+		return ""
+	})
+
+	orchestrator.place(testVM, host, 1, host, keeper) // called off
+	eventually(t, "the copy for the move is gone", func() string { return copies([]*testStore{target}, v2, 0, 0) })
+	if p := copies([]*testStore{keeper}, v2, 1, 1); p != "" {
+		t.Error("the other one suffered: ", p)
+	}
+}
+
+// A VM without copies gets one for the move only.
+func TestMovingVMWithoutCopies(t *testing.T) {
+	stores := startStores(t, 4)
+	orchestrator.letStoresConfirm(t, true)
+	host, target := stores[0], stores[1]
+	orchestrator.place(testVM, host, 0)
+	orchestrator.move(testVM, target, 0)
+	everyoneKnows(t, stores)
+	data := disk(40, "one")
+	host.claim(t, 1, 0, 1, data)
+	eventually(t, "the new place has it", func() string { return copies(stores[1:2], data, 1, 1) })
+	if p := copies(stores[2:], data, 0, 0); p != "" {
+		t.Error("others got it too: ", p)
+	}
+	eventually(t, "it is confirmed", func() string {
+		a, _ := host.hostedAnswer(testVM)
+		if c := a.Confirmation.read(); c.Version != 1 || c.Holders[target.id()] != c.Blocks+len(c.Lists) {
+			return fmt.Sprintf("%+v", c)
+		}
+		return ""
+	})
 }
 
 func TestDeletedVM(t *testing.T) {

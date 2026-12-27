@@ -306,9 +306,12 @@ func (n *BlockNode) runSync(ctx context.Context) {
 		case <-n.toLookAt.signal:
 			stores := append(n.liveStores(), n.self())
 			for _, id := range n.toLookAt.take() {
-				if vm, ok := n.guests.vm(id); ok {
-					n.lookAt(ctx, vm, stores)
-				} else {
+				vm, ok := n.guests.vm(id)
+				mine := false
+				if ok {
+					_, mine = n.lookAt(ctx, vm, stores)
+				}
+				if !mine && vm.Host != n.self().id { // others think it is, so its list may be old
 					n.guests.ask()
 				}
 			}
@@ -376,7 +379,8 @@ func (n *BlockNode) syncVM(ctx context.Context, vm guestVM, stores []store) (que
 		return 0, false
 	}
 	order := n.guests.order(vm, stores)
-	keepers := front(order, vm.Copies)
+	copies := vm.copiesIn(order)
+	keepers := front(order, copies)
 	hosted, wasHere := n.hostedAnswer(vm.VMID)
 	if !wasHere && !slices.ContainsFunc(keepers, func(s store) bool { return s.id == me }) && len(n.owners.list(vm.VMID)) == 0 {
 		return 0, false
@@ -448,7 +452,7 @@ func (n *BlockNode) syncVM(ctx context.Context, vm guestVM, stores []store) (que
 		}
 	}
 	isNeeded := func(cidStr string) bool {
-		return needed(order, me, vm.Copies, func(id string) bool { _, ok := keeps[id][cidStr]; return ok })
+		return needed(order, me, copies, func(id string) bool { _, ok := keeps[id][cidStr]; return ok })
 	}
 
 	missing := make(map[string]struct{})
@@ -468,7 +472,7 @@ func (n *BlockNode) syncVM(ctx context.Context, vm guestVM, stores []store) (que
 		n.fetches.add(j)
 	}
 	// Where the location rules allow fewer stores than copies, these are all there can be.
-	n.dropSpare(ctx, vm.VMID, min(vm.Copies, len(order)), isNeeded, kept)
+	n.dropSpare(ctx, vm.VMID, min(copies, len(order)), isNeeded, kept)
 	if upToDate && len(jobs) == 0 && host.Confirmation.read().Version < host.Version {
 		n.sendNews(ctx, vm.VMID, []store{{id: vm.Host}}) // it can count now
 	}

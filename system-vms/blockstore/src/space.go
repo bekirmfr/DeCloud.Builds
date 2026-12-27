@@ -109,8 +109,9 @@ func (n *BlockNode) runGC(ctx context.Context) (freed int64) {
 	copiesOf := make(map[string]int)
 	for _, vm := range n.guests.allVMs() {
 		if vm.Host == n.self().id {
-			keepers[vm.VMID] = front(n.guests.order(vm, stores), vm.Copies)
-			copiesOf[vm.VMID] = vm.Copies
+			order := n.guests.order(vm, stores)
+			copiesOf[vm.VMID] = vm.copiesIn(order)
+			keepers[vm.VMID] = front(order, copiesOf[vm.VMID])
 		}
 	}
 
