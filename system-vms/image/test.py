@@ -431,7 +431,7 @@ def test_blockstore(folder: pathlib.Path, image: str, sha256: str):
         wait_until_healthy(vm, STORE_PORT)
         ok(vm.run(*CURL, f"http://localhost:{STORE_PORT}/health/mesh")[0] == 0, "/health/mesh answers")
         check_confined(vm, STORE_DIR)
-        ok(vm.sh("cat /proc/sys/net/ipv4/tcp_congestion_control")[1].strip() == "vegas", "copies give way to other traffic (Vegas)")
+        ok(vm.sh("cat /proc/sys/net/ipv4/tcp_congestion_control")[1].strip() == "bbr", "copies stay fast on long, shaky routes (BBR)")
         ok("store-1" in vm.run(*CURL, "http://localhost:8080/")[1], "the dashboard is there")
         ok(vm.run(*CURL, "http://localhost:8080/stats")[0] == 0 and vm.run(*CURL, "http://localhost:8080/owners")[0] != 0,
            "it shows what the page needs and nothing else")
