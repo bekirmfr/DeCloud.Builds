@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ipfs/boxo/blockstore"
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
 )
@@ -261,6 +263,9 @@ func checkedBlock(data []byte, c cid.Cid) (blocks.Block, error) {
 func (n *BlockNode) getBlock(w http.ResponseWriter, r *http.Request, c cid.Cid, owner string, local bool) {
 	ctx := r.Context()
 	blk, err := n.bstore.Get(ctx, c)
+	if errors.Is(err, blockstore.ErrHashMismatch) {
+		n.dropDamaged(ctx, c)
+	}
 	if err != nil && !local {
 		fetchCtx, cancel := context.WithTimeout(ctx, BitswapTimeout)
 		defer cancel()
