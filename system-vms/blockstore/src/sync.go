@@ -267,9 +267,7 @@ func (n *BlockNode) getBlock(w http.ResponseWriter, r *http.Request, c cid.Cid, 
 		n.dropDamaged(ctx, c)
 	}
 	if err != nil && !local {
-		fetchCtx, cancel := context.WithTimeout(ctx, BitswapTimeout)
-		defer cancel()
-		if blk, err = n.bsExch.GetBlock(fetchCtx, c); err == nil {
+		if blk, err = n.download(ctx, fetchJob{c: c, vmId: owner, sources: n.keepersOf(owner)}); err == nil {
 			if err := n.keepBlock(ctx, blk, owner, 0); err != nil {
 				log.Printf("store block %s: %v", cidShort(c.String()), err)
 			}
@@ -290,6 +288,24 @@ func (n *BlockNode) getBlock(w http.ResponseWriter, r *http.Request, c cid.Cid, 
 	w.Header().Set("Content-Length", fmt.Sprint(len(blk.RawData())))
 	w.Header().Set("X-Block-CID", c.String())
 	writeSlowly(w, blk.RawData())
+}
+
+// keepersOf returns the live stores that should have a VM's blocks: the one on its own node
+// and those that keep its copies.
+func (n *BlockNode) keepersOf(vmId string) (ids []string) {
+	vm, ok := n.guests.vm(vmId)
+	if !ok {
+		return nil
+	}
+	stores := n.liveStores()
+	if slices.ContainsFunc(stores, func(s store) bool { return s.id == vm.Host }) {
+		ids = append(ids, vm.Host)
+	}
+	order := n.guests.order(vm, stores)
+	for _, s := range front(order, vm.copiesIn(order)) {
+		ids = append(ids, s.id)
+	}
+	return ids
 }
 
 // ── Sync ─────────────────────────────────────────────────────────────────────
