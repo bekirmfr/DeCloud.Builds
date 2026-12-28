@@ -488,6 +488,58 @@ func TestConfirmedBlockIsOnDisk(t *testing.T) {
 	}
 }
 
+// damage changes a block on the store's disk behind its back.
+func (s *testStore) damage(t *testing.T, data []byte) {
+	t.Helper()
+	files, _ := filepath.Glob(filepath.Join(s.cfg.StorageDir, BlocksSubdir, "*", "*.data"))
+	for _, name := range files {
+		if content, err := os.ReadFile(name); err == nil && bytes.Equal(content, data) {
+			if err := os.WriteFile(name, append([]byte{^data[0]}, data[1:]...), 0644); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+	}
+	t.Fatal("no file has the block")
+}
+
+// A damaged block helps nobody, so the store that finds it must not say any longer that it
+// has it. Then it comes back: from the node agent, or from another store.
+func TestDamagedBlockIsReplaced(t *testing.T) {
+	content := disk(20, "one")
+	host := startStore(t, Config{})
+	host.report(t, 1, 0, 1, content)
+	keeper := startStore(t, Config{}, host)
+	both := []*testStore{host, keeper}
+	eventually(t, "copied", func() string { return wholeCopies(both, content, 2) })
+
+	refused := func(from, to *testStore, data []byte) {
+		from.damage(t, data)
+		if _, err := to.fetchFrom(context.Background(), from.id(), cidOf(data)); err == nil {
+			t.Fatal("got a damaged block")
+		}
+	}
+	refused(host, keeper, content[3])
+	if p := copies([]*testStore{host}, content[3:4], 0, 0); p != "" {
+		t.Error(p)
+	}
+	host.report(t, 2, 0, 1, content) // sends what its store doesn't have
+	refused(keeper, host, content[5])
+	eventually(t, "replaced", func() string {
+		for _, s := range both {
+			for _, data := range content {
+				if _, err := s.bstore.Get(context.Background(), cidOf(data)); err != nil {
+					return err.Error()
+				}
+			}
+			if !slices.Contains(s.owners.list(testVM), cidOf(content[5]).String()) {
+				return "not listed"
+			}
+		}
+		return ""
+	})
+}
+
 // A disk that doesn't answer must not make a store look dead.
 func TestHealthDoesNotNeedTheDisk(t *testing.T) {
 	s := startStore(t, Config{})

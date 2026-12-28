@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ipfs/boxo/blockstore"
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
 )
@@ -507,6 +508,24 @@ func (n *BlockNode) deleteBlocks(ctx context.Context, cids []string) int {
 		deleted++
 	}
 	return deleted
+}
+
+// dropDamaged deletes a block whose content has changed on the disk. As long as this store
+// said that it has the block, nobody would send it again. Now the node agent does, or the
+// next sync gets it from another store.
+func (n *BlockNode) dropDamaged(ctx context.Context, c cid.Cid) {
+	n.deleteMu.Lock()
+	defer n.deleteMu.Unlock()
+	if _, err := n.bstore.Get(ctx, c); !errors.Is(err, blockstore.ErrHashMismatch) {
+		return // it was replaced meanwhile
+	}
+	cidStr := c.String()
+	for _, vmId := range n.owners.owners()[cidStr] {
+		n.owners.remove(vmId, []string{cidStr})
+	}
+	n.deleteBlocks(ctx, []string{cidStr})
+	log.Printf("block %s was damaged on the disk: deleted", cidShort(cidStr))
+	n.diagLog.Add("damaged", map[string]interface{}{"cid": cidShort(cidStr)})
 }
 
 // ── GET /owners ──────────────────────────────────────────────────────────────

@@ -569,8 +569,8 @@ func setup(ctx context.Context, cfg Config) (*BlockNode, error) {
 	if err != nil {
 		return nil, fmt.Errorf("shard func: %w", err)
 	}
-	// true: a block is on the disk before it is confirmed. The node agent never sends a
-	// confirmed block again, so one lost in a sudden stop would be missing for good.
+	// true: a block is on the disk before it is confirmed. A sudden stop would lose it
+	// otherwise, and nobody else may have it yet.
 	fds, err := flatfs.CreateOrOpen(blocksDir, shardFn, true)
 	if err != nil {
 		return nil, fmt.Errorf("open flatfs: %w", err)
@@ -585,7 +585,8 @@ func setup(ctx context.Context, cfg Config) (*BlockNode, error) {
 			Datastore: fds,
 		},
 	})
-	bs := blockstore.NewIdStore(blockstore.NewBlockstore(mds))
+	// Checks every block that it reads: see dropDamaged.
+	bs := blockstore.NewIdStore(&blockstore.ValidatingBlockstore{Blockstore: blockstore.NewBlockstore(mds)})
 
 	// Wait up to 30s for the WG mesh interface to be assigned the advertise IP.
 	if cfg.AdvertiseIP != "" {
