@@ -540,6 +540,32 @@ func TestDamagedBlockIsReplaced(t *testing.T) {
 	})
 }
 
+// The node that rebuilds a lost VM gets each block straight from the store with the copy.
+// Bitswap, which gives up on a slow line, is not needed for it.
+func TestRebuildElsewhere(t *testing.T) {
+	lost, order := startOrdered(t, 3, 1)
+	keeper, target := order[0], order[1]
+	content := disk(20, "one")
+	lost.report(t, 1, 0, 1, content)
+	eventually(t, "copied", func() string { return wholeCopies([]*testStore{keeper}, content, 1) })
+	target.bsExch.Close()
+	orchestrator.place(testVM, target, 1)
+	eventually(t, "known here", func() string {
+		if vm, _ := target.guests.vm(testVM); vm.Host != target.id() {
+			return "still on the lost node"
+		}
+		return ""
+	})
+
+	for _, data := range content {
+		w := httptest.NewRecorder()
+		target.getBlock(w, httptest.NewRequest(http.MethodGet, "/", nil), cidOf(data), testVM, false)
+		if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), data) {
+			t.Fatalf("HTTP %d", w.Code)
+		}
+	}
+}
+
 // A disk that doesn't answer must not make a store look dead.
 func TestHealthDoesNotNeedTheDisk(t *testing.T) {
 	s := startStore(t, Config{})
