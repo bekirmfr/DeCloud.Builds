@@ -11,6 +11,8 @@ import (
 	"time"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
 )
 
@@ -19,7 +21,8 @@ import (
 // ═══════════════════════════════════════════════════════════════════
 
 // HeartbeatInterval is a variable for the tests only. Three missed heartbeats mean that
-// a store is gone.
+// a store is gone, unless it is still connected: gossip gives up on a store for good after
+// a few broken streams, as a slow line can cause, although the connection still works.
 var HeartbeatInterval = 60 * time.Second
 
 // presenceHeartbeat is published on the presence topic by every block store.
@@ -106,13 +109,18 @@ func (n *BlockNode) dropSilentStores() bool {
 	defer n.storesMu.Unlock()
 	dropped := false
 	for id, s := range n.stores {
-		if time.Since(s.seen) > 3*HeartbeatInterval {
+		if time.Since(s.seen) > 3*HeartbeatInterval && !n.connected(id) {
 			log.Printf("Block store %s is gone", cidShort(id))
 			delete(n.stores, id)
 			dropped = true
 		}
 	}
 	return dropped
+}
+
+func (n *BlockNode) connected(id string) bool {
+	p, err := peer.Decode(id)
+	return err == nil && n.host.Network().Connectedness(p) == network.Connected
 }
 
 func (n *BlockNode) self() store { return store{id: n.host.ID().String(), full: n.isFull()} }
@@ -126,8 +134,8 @@ func (n *BlockNode) liveStores() []store {
 	for _, s := range n.stores {
 		result = append(result, s)
 	}
-	for _, p := range n.pubsub.ListPeers(GossipSubPresenceTopic) {
-		if id := p.String(); n.stores[id].id == "" {
+	for _, p := range n.host.Network().Peers() { // DHT VMs are among them
+		if id := p.String(); n.stores[id].id == "" && n.guests.knowsStore(id) {
 			result = append(result, store{id: id})
 		}
 	}

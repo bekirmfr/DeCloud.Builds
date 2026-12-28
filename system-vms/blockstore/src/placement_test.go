@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -263,4 +264,41 @@ func TestStoresThatDisagree(t *testing.T) {
 			s.stop()
 		}
 	}
+}
+
+// A slow line can break the gossip streams so often that gossip gives up on a store for
+// good. Its connection still works, so the copying must go on.
+func TestCopyWithoutGossip(t *testing.T) {
+	stores := startStores(t, 2)
+	host, other := stores[0], stores[1]
+	orchestrator.place(testVM, host, 1)
+	everyoneKnows(t, stores)
+	knows := func(s, o *testStore) bool {
+		return slices.Contains(s.pubsub.ListPeers(GossipSubPresenceTopic), o.host.ID())
+	}
+	silent := 0 // rounds in a row: between two attempts it looks the same
+	eventually(t, "gossip gives up", func() string {
+		for _, c := range host.host.Network().ConnsToPeer(other.host.ID()) {
+			for _, s := range c.GetStreams() {
+				if strings.HasPrefix(string(s.Protocol()), "/meshsub/") {
+					s.Reset()
+				}
+			}
+		}
+		if silent++; knows(host, other) || knows(other, host) {
+			silent = 0
+		}
+		if silent < 10 {
+			return "not yet"
+		}
+		return ""
+	})
+	time.Sleep(5 * HeartbeatInterval) // for the old heartbeats to expire
+	if knows(host, other) || knows(other, host) {
+		t.Fatal("gossip came back, so this tests nothing")
+	}
+
+	data := disk(10, "one")
+	host.claim(t, 1, 0, 1, data)
+	eventually(t, "the other store has it", func() string { return copies(stores[1:], data, 1, 1) })
 }

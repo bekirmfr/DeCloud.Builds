@@ -25,7 +25,8 @@ import (
 // where the scripts still do these jobs.
 const standaloneEnv = "DECLOUD_STANDALONE"
 
-const (
+// Variables for the tests only.
+var (
 	joinRetry    = 30 * time.Second // while there is no other store, or blocks can't be announced
 	joinInterval = 60 * time.Second // otherwise
 )
@@ -90,13 +91,13 @@ func (n *BlockNode) joinLoop(ctx context.Context, vm *mesh.VM) {
 	}
 }
 
-// wellConnected: more than the DHT VM of this node is connected, and blocks can be
-// announced. Peers alone can mislead, when no DHT VM is among them.
+// wellConnected: there is another store, and blocks can be announced. Counting peers would
+// mislead: DHT VMs are among them, also those of other nodes.
 func (n *BlockNode) wellConnected() bool {
 	n.mu.RLock()
 	announced, failed := n.diag.DHTAnnounceSuccess, n.diag.DHTAnnounceFail
 	n.mu.RUnlock()
-	return len(n.host.Network().Peers()) > 1 && (announced > 0 || failed == 0)
+	return len(n.liveStores()) > 0 && (announced > 0 || failed == 0)
 }
 
 // The dashboard files are copies of ../assets/dashboard.*, which the Debian VM still

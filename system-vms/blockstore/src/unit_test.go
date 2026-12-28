@@ -22,6 +22,7 @@ import (
 func TestMain(m *testing.M) {
 	HeartbeatInterval = time.Second
 	SyncInterval = 2 * time.Second
+	joinRetry, joinInterval = time.Second, 2*time.Second
 	connsPerAddress = 100
 	guestListPause = 300 * time.Millisecond
 	GuestListInterval = 2 * time.Second
