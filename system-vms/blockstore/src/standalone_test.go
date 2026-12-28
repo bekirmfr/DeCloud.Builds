@@ -15,6 +15,11 @@ import (
 	"testing"
 
 	"decloud-mesh"
+
+	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/multiformats/go-multiaddr"
 )
 
 func TestDashboard(t *testing.T) {
@@ -119,9 +124,18 @@ func TestIdentityFromNodeAgent(t *testing.T) {
 // joinLoop finds the DHT VM of this node through the node agent, and other stores through
 // the orchestrator.
 func TestJoinLoop(t *testing.T) {
-	stores := startStores(t, 2) // one plays the DHT VM
-	local, remote := stores[0], stores[1]
-	addr := func(s *testStore) string { return fmt.Sprintf("%s/p2p/%s", s.host.Addrs()[0], s.host.ID()) }
+	remote := startStore(t, Config{})
+	// The DHT VMs of this node and of another one.
+	var dhts []host.Host
+	for range 2 {
+		h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+		dhts = append(dhts, h)
+	}
+	local := dhts[0]
 	joined := make(chan map[string]string, 10)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -131,7 +145,8 @@ func TestJoinLoop(t *testing.T) {
 				"wireGuardPrivateKey":     "key", "authToken": testToken,
 			})
 		case "/api/system-vms/dht/peer-info":
-			fmt.Fprintf(w, `{"peerId":%q,"ipAddress":"127.0.0.1","port":%d}`, local.host.ID(), local.cfg.ListenPort)
+			port, _ := local.Addrs()[0].ValueForProtocol(multiaddr.P_TCP)
+			fmt.Fprintf(w, `{"peerId":%q,"ipAddress":"127.0.0.1","port":%s}`, local.ID(), port)
 		case "/api/blockstore/join":
 			var body map[string]string
 			json.NewDecoder(r.Body).Decode(&body)
@@ -139,9 +154,16 @@ func TestJoinLoop(t *testing.T) {
 				t.Error("joined without a token")
 			}
 			joined <- body
-			json.NewEncoder(w).Encode(map[string]any{"success": true, "peerIdRegistered": true, "bootstrapPeers": []string{addr(remote)}})
+			json.NewEncoder(w).Encode(map[string]any{"success": true, "peerIdRegistered": true, "bootstrapPeers": []string{fmt.Sprintf("%s/p2p/%s", remote.host.Addrs()[0], remote.host.ID())}})
 		case "/api/blockstore/guests":
-			orchestrator.Config.Handler.ServeHTTP(w, r)
+			rec := httptest.NewRecorder()
+			orchestrator.Config.Handler.ServeHTTP(rec, r)
+			var list guestAnswer
+			json.NewDecoder(rec.Body).Decode(&list)
+			for _, h := range dhts {
+				list.PeerIDs = append(list.PeerIDs, h.ID().String())
+			}
+			json.NewEncoder(w).Encode(list)
 		default:
 			http.NotFound(w, r)
 		}
@@ -156,15 +178,23 @@ func TestJoinLoop(t *testing.T) {
 	if body := <-joined; body["peerId"] != n.host.ID().String() || body["advertiseIp"] != "10.20.1.7" {
 		t.Errorf("join = %v", body)
 	}
-	eventually(t, "connected to both", func() string {
-		for _, s := range stores {
-			if len(n.host.Network().ConnsToPeer(s.host.ID())) == 0 {
-				return "missing " + s.host.ID().String()
+	connected := func() string {
+		for _, h := range []host.Host{local, remote.host} {
+			if len(n.host.Network().ConnsToPeer(h.ID())) == 0 {
+				return "missing " + h.ID().String()
 			}
 		}
 		if got := readExpectedPeers(n.cfg.StorageDir); got != 1 {
 			return fmt.Sprintf("expected peers = %d", got)
 		}
 		return ""
-	})
+	}
+	eventually(t, "connected to both", connected)
+
+	// The connection with the only other store breaks. The DHT VMs don't make up for it.
+	if err := n.host.Connect(ctx, peer.AddrInfo{ID: dhts[1].ID(), Addrs: dhts[1].Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	n.host.Network().ClosePeer(remote.host.ID())
+	eventually(t, "connected again", connected)
 }
