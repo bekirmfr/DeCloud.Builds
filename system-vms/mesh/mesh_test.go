@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -247,6 +248,22 @@ func TestJoin(t *testing.T) {
 		vm.AdvertiseIP = ip
 		if _, err := vm.Join(context.Background(), orch.URL, "peer"); err == nil || body != nil {
 			t.Errorf("joined with address %q", ip)
+		}
+	}
+}
+
+func TestDashboardAnswersOnlyItsNodeAndTheOrchestrator(t *testing.T) {
+	h := ownNodeOnly(netip.MustParseAddr("192.168.122.1"), http.NotFoundHandler())
+	for from, want := range map[string]int{
+		"127.0.0.1:4000": 404, "192.168.122.1:4000": 404, "[::ffff:192.168.122.1]:4000": 404, "10.20.0.1:4000": 404,
+		"192.168.122.7:4000": 403, "10.20.3.2:4000": 403, "203.0.113.9:4000": 403, "": 403,
+	} {
+		r := httptest.NewRequest("GET", "/health", nil)
+		r.RemoteAddr = from
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Errorf("from %q = %d, want %d", from, w.Code, want)
 		}
 	}
 }

@@ -124,7 +124,7 @@ func main() {
 		id.tunnelIP(), len(saved.Peers), len(saved.Forwards))
 
 	failed := make(chan error, 4)
-	api := newAPI(r)
+	api := newAPI(r, agent.host)
 	for _, port := range []int{apiPort, webPort} {
 		// Listening here, not in serve, so that the announcement below is true.
 		l, err := net.Listen("tcp", net.JoinHostPort("", strconv.Itoa(port)))

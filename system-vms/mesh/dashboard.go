@@ -5,12 +5,16 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"net/netip"
 	"path"
 	"strings"
 	"time"
 )
 
 const dashboardAddr = ":8080"
+
+// orchestrator is the Orchestrator's address in Network. The relay lets only its key use it.
+var orchestrator = netip.MustParseAddr("10.20.0.1")
 
 // Dashboard serves the page in files (dashboard.html and what it loads from
 // /static/), with the given placeholders filled in. All other requests go to api.
@@ -50,11 +54,28 @@ func NotFound(w http.ResponseWriter, msg string) {
 	json.NewEncoder(w).Encode(map[string]any{"error": msg, "status": http.StatusNotFound})
 }
 
+// ownNodeOnly answers this VM itself, its node (which passes the dashboard on to its
+// owner) and the Orchestrator. All other nodes are in the same network and get nothing.
+func ownNodeOnly(node netip.Addr, h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		from, _ := netip.ParseAddrPort(r.RemoteAddr) // not valid: matches nobody
+		if a := from.Addr().Unmap(); a != node && a != orchestrator && !a.IsLoopback() {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
 // ServeDashboard ends the program when the port cannot be served.
 func ServeDashboard(h http.Handler) {
+	gateway, err := defaultGateway()
+	if err != nil {
+		log.Fatalf("Dashboard: %v", err)
+	}
 	srv := &http.Server{
 		Addr:              dashboardAddr,
-		Handler:           h,
+		Handler:           ownNodeOnly(netip.MustParseAddr(gateway), h),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      40 * time.Second, // the DHT's /providers/ may take 30 s
