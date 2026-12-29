@@ -268,6 +268,8 @@ runcmd:
   # in the role layer).
   - ln -sf /lib/systemd/system/qemu-guest-agent.service /etc/systemd/system/multi-user.target.wants/qemu-guest-agent.service
   - systemctl start qemu-guest-agent
+  # Alpine has OpenRC instead of systemd.
+  - command -v systemctl >/dev/null || { rc-update add qemu-guest-agent default; rc-service qemu-guest-agent start; }
 
   # Configure SSH Certificate Authority.
   - |
