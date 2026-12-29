@@ -29,9 +29,10 @@ const maxBody = 64 << 10
 
 type api struct{ r *relay }
 
-// newAPI serves the same routes and answers as relay-api.py. Reading is open;
-// every POST needs this relay's token.
-func newAPI(r *relay) http.Handler {
+// newAPI serves the same routes and answers as relay-api.py. Only this VM, its node and the
+// Orchestrator may read: the answers name every node here with its public address. Every POST
+// needs this relay's token, wherever it comes from; other nodes add their system VMs that way.
+func newAPI(r *relay, node netip.Addr) http.Handler {
 	a := api{r}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", a.health)
@@ -63,7 +64,15 @@ func newAPI(r *relay) http.Handler {
 		posts.ServeHTTP(w, req)
 	})
 	mux.HandleFunc("/", notFound)
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		from, _ := netip.ParseAddrPort(req.RemoteAddr) // not valid: matches nobody
+		a := from.Addr().Unmap()
+		if req.Method != http.MethodPost && a != node && a != orchestratorIP.Addr() && !a.IsLoopback() {
+			fail(w, http.StatusForbidden, "Forbidden", "Only this relay's node may read this")
+			return
+		}
+		mux.ServeHTTP(w, req)
+	})
 }
 
 func (a api) authorized(req *http.Request) bool {

@@ -157,19 +157,55 @@ func TestFailedChangesChangeNothing(t *testing.T) {
 		t.Errorf("state changed: %+v", r.state)
 	}
 	w := httptest.NewRecorder()
-	newAPI(r).ServeHTTP(w, httptest.NewRequest("GET", "/health", nil))
+	newAPI(r, hostIP).ServeHTTP(w, fromHost("GET", "/health"))
 	if w.Code != http.StatusServiceUnavailable {
 		t.Errorf("/health = %d without a tunnel, want 503", w.Code)
 	}
 }
 
+func fromHost(method, path string) *http.Request {
+	r := httptest.NewRequest(method, path, nil)
+	r.RemoteAddr = "192.168.122.1:4000"
+	return r
+}
+
+var hostIP = netip.MustParseAddr("192.168.122.1")
+
 func TestHealthNeedsTheOrchestrator(t *testing.T) {
 	r, tun, _ := newTestRelay(t)
 	clear(tun.peers)
 	w := httptest.NewRecorder()
-	newAPI(r).ServeHTTP(w, httptest.NewRequest("GET", "/health", nil))
+	newAPI(r, hostIP).ServeHTTP(w, fromHost("GET", "/health"))
 	if w.Code != http.StatusServiceUnavailable {
 		t.Errorf("/health = %d, want 503", w.Code)
+	}
+}
+
+// Other nodes are in the same network as the Orchestrator. They may change something
+// with the token, but not read who else is here.
+func TestOnlyItsNodeAndTheOrchestratorMayRead(t *testing.T) {
+	r, _, _ := newTestRelay(t)
+	for from, want := range map[string]int{
+		"127.0.0.1:4000": 200, "192.168.122.1:4000": 200, "[::ffff:192.168.122.1]:4000": 200, "10.20.0.1:4000": 200,
+		"192.168.122.7:4000": 403, "10.20.3.2:4000": 403, "203.0.113.9:4000": 403, "": 403,
+	} {
+		for _, path := range []string{"/", "/health", "/static/dashboard.js", "/api/relay/wireguard", "/api/relay/status"} {
+			req := httptest.NewRequest("GET", path, nil)
+			req.RemoteAddr = from
+			w := httptest.NewRecorder()
+			newAPI(r, hostIP).ServeHTTP(w, req)
+			if w.Code != want {
+				t.Errorf("GET %s from %q = %d, want %d", path, from, w.Code, want)
+			}
+		}
+	}
+	req := httptest.NewRequest("POST", "/api/relay/flush-port-forwards", nil)
+	req.RemoteAddr = "10.20.3.2:4000"
+	req.Header.Set("Authorization", "Bearer "+r.id.token)
+	w := httptest.NewRecorder()
+	newAPI(r, hostIP).ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Errorf("a node with the token got %d", w.Code)
 	}
 }
 
@@ -180,7 +216,7 @@ func TestNoTokenMeansNoChanges(t *testing.T) {
 		req := httptest.NewRequest("POST", "/api/relay/flush-port-forwards", nil)
 		req.Header.Set("Authorization", header)
 		w := httptest.NewRecorder()
-		newAPI(r).ServeHTTP(w, req)
+		newAPI(r, hostIP).ServeHTTP(w, req)
 		if w.Code != http.StatusUnauthorized {
 			t.Errorf("%q: HTTP %d, want 401", header, w.Code)
 		}
@@ -254,7 +290,7 @@ func TestDashboardFilesMatchAssets(t *testing.T) {
 
 func TestSelfCheckEndsAHangingRelay(t *testing.T) {
 	r, _, _ := newTestRelay(t)
-	srv := httptest.NewServer(newAPI(r))
+	srv := httptest.NewServer(newAPI(r, hostIP))
 	defer srv.Close()
 	ended := make(chan error, 1)
 	go func() { ended <- checkSelf(t.Context(), srv.URL+"/health", 10*time.Millisecond) }()

@@ -44,6 +44,7 @@ func (id identity) tunnelIP() netip.Addr {
 // its default gateway.
 type nodeAgent struct {
 	baseURL string
+	host    netip.Addr
 	localIP string // this VM's address as the host sees it
 	client  *http.Client
 }
@@ -64,8 +65,10 @@ func newNodeAgent() (*nodeAgent, error) {
 			return nil, err
 		}
 		defer c.Close()
+		host, _ := netip.AddrFromSlice(r.Gw)
 		return &nodeAgent{
 			baseURL: "http://" + addr,
+			host:    host.Unmap(),
 			localIP: c.LocalAddr().(*net.UDPAddr).IP.String(),
 			client:  &http.Client{Timeout: 10 * time.Second},
 		}, nil
