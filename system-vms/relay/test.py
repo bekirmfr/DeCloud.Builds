@@ -280,6 +280,8 @@ def traffic(relay_key: str, folder: pathlib.Path):
     eventually(lambda: curl("first", f"http://{two}:45000") == "second", "nodes reach each other through the relay")
     eventually(lambda: curl("orch", f"http://{one}:45000") == "first", "the orchestrator reaches a node")
     ok('"healthy"' in curl("orch", f"http://{relay}:8080/health"), "the orchestrator reaches the relay's API")
+    ok(all('"Forbidden"' in curl("first", f"http://{relay}:{p}/api/relay/wireguard") for p in (80, 8080)),
+       "a node can't read who else is connected")
     peers = {p["public_key"]: p for p in state_of(NEW)["peers"]}
     ok(peers[first]["latest_handshake"] > time.time() - 60 and peers[first]["rx_bytes"] > 0, "handshake and traffic are shown")
     ok(peers[first]["endpoint"].startswith("192.168.122.41:"), "the node's address is shown")
