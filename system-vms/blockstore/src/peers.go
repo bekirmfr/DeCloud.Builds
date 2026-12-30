@@ -111,6 +111,8 @@ type guestAnswer struct {
 	PeerIDs []string     `json:"peerIds"`
 	Stores  []guestStore `json:"stores"`
 	VMs     []guestVM    `json:"vms"`
+	// Snapshots are apart from the VMs because earlier releases would take them for some.
+	Snapshots []guestVM `json:"snapshots"`
 	// StoresConfirm: before a rebuild, the orchestrator asks the stores for the newest
 	// confirmation. Until it does, the version that it confirmed itself has to stay.
 	StoresConfirm bool `json:"storesConfirm"`
@@ -131,6 +133,10 @@ type guestVM struct {
 	// Next is the store on the node that the VM is moving to. It keeps a whole copy besides the
 	// others, also of a VM that otherwise has none.
 	Next string `json:"next"`
+
+	// Only for a snapshot (see snapshots.go), whose own id is VMID:
+	Of    string   `json:"of"`    // the VM it was taken of
+	Lists []string `json:"lists"` // blocks that name all its blocks
 }
 
 func (vm guestVM) allows(s guestStore) bool {
@@ -173,7 +179,7 @@ func (g *guestList) set(list guestAnswer) (changed bool) {
 		stores[s.PeerID] = s
 	}
 	vms := make(map[string]guestVM, len(list.VMs))
-	for _, vm := range list.VMs {
+	for _, vm := range append(slices.Clone(list.VMs), list.Snapshots...) {
 		if vm.Next == "" {
 			vm.Copies = max(vm.Copies, 1)
 		}

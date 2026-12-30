@@ -136,28 +136,35 @@ func (n *BlockNode) runFetchWorker(ctx context.Context) {
 		if !ok {
 			return
 		}
-		n.fetchBlock(ctx, j)
-		if vm, ok := n.guests.vm(j.vmId); n.fetches.done(j) && ok {
+		here := n.fetchBlock(ctx, j)
+		if vm, ok := n.guests.vm(j.vmId); !n.fetches.done(j) || !ok {
+			continue
+		} else if !vm.isSnapshot() {
 			n.sendNews(ctx, vm.VMID, []store{{id: vm.Host}}) // it can count now
+		} else if here {
+			n.toLookAt.add(vm.VMID) // for what the lists name, or to say that all is here
 		}
 	}
 }
 
-func (n *BlockNode) fetchBlock(ctx context.Context, j fetchJob) {
+func (n *BlockNode) fetchBlock(ctx context.Context, j fetchJob) (here bool) {
 	cidStr := j.c.String()
-	if n.keepIfHere(ctx, j.c, j.vmId) || n.isFull() {
-		return
+	if n.keepIfHere(ctx, j.c, j.vmId) {
+		return true
+	}
+	if n.isFull() {
+		return false
 	}
 	start := time.Now()
 	blk, err := n.download(ctx, j)
 	if err != nil {
 		n.diagLog.Add("fetch_fail", map[string]interface{}{
 			"cid": cidShort(cidStr), "error": err.Error(), "duration_ms": time.Since(start).Milliseconds()})
-		return
+		return false
 	}
 	if err := n.keepBlock(ctx, blk, j.vmId, 0); err != nil {
 		log.Printf("store block %s: %v", cidShort(cidStr), err)
-		return
+		return false
 	}
 	n.mu.Lock()
 	n.bitswapReceived++
@@ -165,6 +172,7 @@ func (n *BlockNode) fetchBlock(ctx context.Context, j fetchJob) {
 	n.diagLog.Add("fetch", map[string]interface{}{
 		"cid": cidShort(cidStr), "bytes": len(blk.RawData()), "duration_ms": time.Since(start).Milliseconds()})
 	n.announceToDHT(j.c)
+	return true
 }
 
 // download gets a block straight from a store that has it. Bitswap finds it when none of
@@ -367,6 +375,9 @@ func (n *BlockNode) syncAll(ctx context.Context) {
 
 // lookAt does this store's part for a VM: count its copies, or keep one.
 func (n *BlockNode) lookAt(ctx context.Context, vm guestVM, stores []store) (queued int, mine bool) {
+	if vm.isSnapshot() {
+		return n.syncSnapshot(ctx, vm, stores)
+	}
 	if vm.Host == n.self().id {
 		n.countCopies(ctx, vm, stores)
 		return 0, false
@@ -447,14 +458,27 @@ func (n *BlockNode) syncVM(ctx context.Context, vm guestVM, stores []store) (que
 		}
 	}
 
-	sources := make(map[string][]string)          // block → stores that have it
-	keeps := make(map[string]map[string]struct{}) // store → blocks it has and won't delete
-	kept := make(map[string]int)                  // block → stores that keep it
-	if hostUp {                                   // most likely to have a block, so first
+	sources := sourcesOf(answers, order)
+	if hostUp { // it may lack a block, but is the likeliest to have it
 		for _, c := range host.CIDs {
-			sources[c] = []string{vm.Host}
+			sources[c] = append([]string{vm.Host}, slices.DeleteFunc(sources[c], func(id string) bool { return id == vm.Host })...)
 		}
 	}
+	// Where the location rules allow fewer stores than copies, these are all there can be.
+	queued = n.share(ctx, vm, order, copies, min(copies, len(order)), want, answers, sources, upToDate)
+	if upToDate && queued == 0 && host.Confirmation.read().Version < host.Version {
+		n.sendNews(ctx, vm.VMID, []store{{id: vm.Host}}) // it can count now
+	}
+	return queued, true
+}
+
+// share fetches those of the wanted blocks that this store has to keep, and deletes what enough
+// others keep instead. all: nothing else is wanted. Returns the number of blocks to fetch.
+func (n *BlockNode) share(ctx context.Context, vm guestVM, order []store, copies, enough int, want map[string]struct{},
+	answers map[string]ownerAnswer, sources map[string][]string, all bool) int {
+	me := n.self().id
+	keeps := make(map[string]map[string]struct{}) // store → blocks it has and won't delete
+	kept := make(map[string]int)                  // block → stores that keep it
 	for _, s := range order {
 		a, ok := answers[s.id]
 		if !ok || a.Hosting { // that would be the list of a VM that has left it
@@ -462,7 +486,6 @@ func (n *BlockNode) syncVM(ctx context.Context, vm guestVM, stores []store) (que
 		}
 		keeps[s.id] = make(map[string]struct{}, len(a.CIDs))
 		for _, c := range a.CIDs {
-			sources[c] = append(sources[c], s.id)
 			keeps[s.id][c] = struct{}{}
 		}
 		for _, c := range a.Spare {
@@ -486,18 +509,14 @@ func (n *BlockNode) syncVM(ctx context.Context, vm guestVM, stores []store) (que
 		missing[cidStr] = struct{}{}
 		jobs = append(jobs, fetchJob{c: c, vmId: vm.VMID, sources: sources[cidStr]})
 	}
-	if upToDate {
+	if all {
 		n.fetches.keepOnly(vm.VMID, missing)
 	}
 	for _, j := range jobs {
 		n.fetches.add(j)
 	}
-	// Where the location rules allow fewer stores than copies, these are all there can be.
-	n.dropSpare(ctx, vm.VMID, min(copies, len(order)), isNeeded, kept)
-	if upToDate && len(jobs) == 0 && host.Confirmation.read().Version < host.Version {
-		n.sendNews(ctx, vm.VMID, []store{{id: vm.Host}}) // it can count now
-	}
-	return len(jobs), true
+	n.dropSpare(ctx, vm.VMID, enough, isNeeded, kept)
+	return len(jobs)
 }
 
 // forEach runs f for every store, a few at a time, and waits for all.
