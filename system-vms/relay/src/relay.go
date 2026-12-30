@@ -395,8 +395,8 @@ func (r *relay) relayNetwork(s string) (netip.Prefix, error) {
 	if err != nil {
 		return p, err
 	}
-	if p.Bits() != 24 || p != p.Masked() || !meshNetwork.Contains(p.Addr()) || p == r.id.network() || p.Contains(orchestratorIP.Addr()) {
-		return p, fmt.Errorf("%s is not another relay's subnet (such as 10.20.2.0/24)", s)
+	if p.Bits() != subnetBits || p != p.Masked() || !meshNetwork.Contains(p.Addr()) || p == r.id.network() || p.Contains(orchestratorIP.Addr()) {
+		return p, fmt.Errorf("%s is not another relay's subnet (such as 10.20.2.0/23)", s)
 	}
 	return p, nil
 }
