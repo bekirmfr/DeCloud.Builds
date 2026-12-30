@@ -1,0 +1,27 @@
+name: VM check tests
+
+on:
+  pull_request:
+    paths:
+      - 'vm-check/**'
+      - '.github/workflows/vm-check-tests.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: vm-check
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache-dependency-path: vm-check/go.mod
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+      - run: GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -o /tmp/vm-check-arm64 .
