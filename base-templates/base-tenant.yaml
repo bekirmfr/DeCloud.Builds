@@ -112,6 +112,7 @@ ssh_pwauth: __SSH_PASSWORD_AUTH__
 # curl, jq, openssl: required by the artifact-fetch pipeline (runcmd below)
 # and by the provisioning library (component() uses jq; fetch() uses curl).
 packages:
+  - bash # the node's commands inside the VM need it; Alpine has none
   - qemu-guest-agent
   - curl
   - jq
