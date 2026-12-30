@@ -60,7 +60,11 @@ var orchestrator = func() *testOrchestrator {
 				answer.PeerIDs = append(answer.PeerIDs, s.PeerID)
 			}
 			for _, vm := range o.vms {
-				answer.VMs = append(answer.VMs, vm)
+				if vm.isSnapshot() {
+					answer.Snapshots = append(answer.Snapshots, vm)
+				} else {
+					answer.VMs = append(answer.VMs, vm)
+				}
 			}
 			json.NewEncoder(w).Encode(answer)
 		case "POST /api/blockstore/deleted-vms":

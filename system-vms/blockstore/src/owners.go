@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/url"
@@ -55,9 +56,9 @@ func (o *ownerIndex) path(vmId string) string {
 	return filepath.Join(o.dir, filepath.Base(vmId)+".cids")
 }
 
-func (o *ownerIndex) add(vmId, cidStr string) {
+func (o *ownerIndex) add(vmId string, cids ...string) error {
 	if vmId == "" {
-		return
+		return nil
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -66,24 +67,26 @@ func (o *ownerIndex) add(vmId, cidStr string) {
 		set = make(map[string]struct{})
 		o.byVM[vmId] = set
 	}
-	if _, ok := set[cidStr]; ok {
-		return
+	cids = slices.DeleteFunc(slices.Clone(cids), func(c string) bool { _, ok := set[c]; return ok })
+	if len(cids) == 0 {
+		return nil
 	}
 	f, err := os.OpenFile(o.path(vmId), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
-		log.Printf("owner index: VM %s: %v", vmId, err)
-		return
+		return fmt.Errorf("owner index: VM %s: %w", vmId, err)
 	}
 	defer f.Close()
-	_, err = f.WriteString(cidStr + "\n")
+	_, err = f.WriteString(strings.Join(cids, "\n") + "\n")
 	if err == nil {
 		err = f.Sync() // like the block itself: see setup
 	}
 	if err != nil {
-		log.Printf("owner index: VM %s: %v", vmId, err)
-		return
+		return fmt.Errorf("owner index: VM %s: %w", vmId, err)
 	}
-	set[cidStr] = struct{}{}
+	for _, c := range cids {
+		set[c] = struct{}{}
+	}
+	return nil
 }
 
 // remove takes blocks off a VM's list and returns those that no other VM uses.
@@ -396,8 +399,7 @@ func (n *BlockNode) keepBlock(ctx context.Context, blk blocks.Block, vmId string
 	cidStr := blk.Cid().String()
 	n.touchBlock(cidStr, int64(len(blk.RawData())))
 	n.notePushed(vmId, cidStr, version)
-	n.owners.add(vmId, cidStr)
-	return nil
+	return n.owners.add(vmId, cidStr)
 }
 
 // keepIfHere lists a block under a VM if this store has it already.
@@ -406,7 +408,9 @@ func (n *BlockNode) keepIfHere(ctx context.Context, c cid.Cid, vmId string) bool
 	defer n.deleteMu.RUnlock()
 	has, _ := n.bstore.Has(ctx, c)
 	if has {
-		n.owners.add(vmId, c.String())
+		if err := n.owners.add(vmId, c.String()); err != nil {
+			log.Print(err)
+		}
 	}
 	return has
 }

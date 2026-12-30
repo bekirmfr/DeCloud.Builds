@@ -32,6 +32,7 @@ system-vms/
       placement.go                # Which store keeps a block
       sync.go                     # Getting the blocks this store has to keep
       owners.go                   # Which blocks belong to which VM, which are outdated
+      snapshots.go                # Snapshots of VMs: whose list of blocks to follow, signing for a whole copy
       space.go                    # Room, and what may be deleted
       go.mod
       go.sum

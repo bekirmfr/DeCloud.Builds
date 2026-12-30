@@ -154,6 +154,9 @@ func (n *BlockNode) liveStores() []store {
 // one on the VM's own node, which is lost together with the VM, and none that breaks the
 // customer's location rules. Stores of an owner who has one before them come last.
 //
+// A snapshot goes where the VM's copies are, whose blocks it shares. The store on the VM's own
+// node can keep it too, but only when there is no other.
+//
 // The store that the VM is moving to comes before all, whatever the rules say: they are about
 // where the VM may be until then.
 func (g *guestList) order(vm guestVM, live []store) (order []store) {
@@ -163,6 +166,11 @@ func (g *guestList) order(vm guestVM, live []store) (order []store) {
 		rank  [32]byte
 	}
 	var all []candidate
+	var last []store
+	sortedBy := vm.VMID
+	if vm.isSnapshot() {
+		sortedBy = vm.Of
+	}
 	owners := make(map[int]bool)
 	g.mu.RLock()
 	if host, ok := g.stores[vm.Host]; ok {
@@ -175,8 +183,13 @@ func (g *guestList) order(vm guestVM, live []store) (order []store) {
 			order = append(order, s)
 			continue
 		}
-		if ok && s.id != vm.Host && vm.allows(known) {
-			all = append(all, candidate{s, known.Owner, sha256.Sum256([]byte(vm.VMID + "/" + s.id))})
+		if !ok || !vm.allows(known) {
+			continue
+		}
+		if s.id != vm.Host {
+			all = append(all, candidate{s, known.Owner, sha256.Sum256([]byte(sortedBy + "/" + s.id))})
+		} else if vm.isSnapshot() {
+			last = []store{s}
 		}
 	}
 	g.mu.RUnlock()
@@ -192,7 +205,7 @@ func (g *guestList) order(vm guestVM, live []store) (order []store) {
 			first = append(first, c.store)
 		}
 	}
-	return append(append(order, first...), sameOwner...)
+	return slices.Concat(order, first, sameOwner, last)
 }
 
 // copiesIn returns how many copies there are to be, with the one for the node that the VM is
