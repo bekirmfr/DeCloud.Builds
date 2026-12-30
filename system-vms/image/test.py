@@ -52,7 +52,7 @@ def key() -> str:
 STATE = json.dumps({
     "ed25519PrivateKeyBase64": key(),
     "wireGuardPrivateKey": key(),
-    "relaySubnet": "10.20.3.0/24",
+    "relaySubnet": "10.20.4.0/24",
     "authToken": RELAY_TOKEN,
     "storageQuotaBytes": 10 * 1024 * MIB,
 }).encode()
@@ -313,11 +313,11 @@ def test_relay(vm: Vm):
     for n in range(RELAY_PEERS):
         private = key()
         peer = subprocess.run(["wg", "pubkey"], input=private, capture_output=True, text=True, check=True).stdout.strip() if WIREGUARD else key()
-        commands.append(f"""{post}/add-peer -d '{{"public_key": "{peer}", "allowed_ips": "10.20.3.{n + 1}/32"}}' >/dev/null || exit 1""")
+        commands.append(f"""{post}/add-peer -d '{{"public_key": "{peer}", "allowed_ips": "10.20.4.{n + 1}/32"}}' >/dev/null || exit 1""")
         clients.append((f"wgt{n}", private))
     for start in range(0, RELAY_PEERS, 25):
         ok(vm.sh("\n".join(commands[start:start + 25]))[0] == 0, f"nodes {start + 1} to {start + 25} added")
-    ok(vm.sh(f"""{post}/add-port-forward -d '{{"public_port": 40001, "tunnel_ip": "10.20.3.1", "tunnel_port": 40001, "protocol": "both"}}'""")[0] == 0,
+    ok(vm.sh(f"""{post}/add-port-forward -d '{{"public_port": 40001, "tunnel_ip": "10.20.4.1", "tunnel_port": 40001, "protocol": "both"}}'""")[0] == 0,
        "a custom port can be opened")
     if WIREGUARD:
         try:
