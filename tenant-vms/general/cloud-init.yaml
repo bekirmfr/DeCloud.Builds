@@ -52,3 +52,13 @@ runcmd:
   # on Debian 12, consistent with qemu-guest-agent pattern in base-tenant).
   - ln -sf /etc/systemd/system/welcome.service /etc/systemd/system/multi-user.target.wants/welcome.service
   - systemctl start welcome
+  # Alpine has OpenRC instead of systemd.
+  - |
+    if ! command -v systemctl >/dev/null; then
+      printf '%s\n' '#!/sbin/openrc-run' 'description="DeCloud Welcome Page with Caching"' \
+        'supervisor=supervise-daemon' 'command=/usr/local/bin/welcome-server.py' \
+        'directory=/var/www' 'depend() { need net; }' >/etc/init.d/welcome
+      chmod 755 /etc/init.d/welcome
+      rc-update add welcome default
+      rc-service welcome start
+    fi
