@@ -12,7 +12,8 @@ import (
 	"github.com/ipfs/go-cid"
 )
 
-const testSnapshot = "snap-1"
+// Each test has its own: an id that was deleted once stays deleted.
+const testSnapshot, testSnapshot2, testSnapshot3 = "snap-1", "snap-2", "snap-3"
 
 // takeSnapshot does what a node agent does: it says what the snapshot consists of, brings the
 // blocks that are missing, and gets the lists.
@@ -166,9 +167,9 @@ func TestSnapshotOfVMWithoutCopies(t *testing.T) {
 	orchestrator.unlist(testVM, false) // of an earlier test, with its rules
 	stores := startStores(t, 3)
 	host := stores[0]
-	t.Cleanup(func() { orchestrator.unlist(testSnapshot, false) })
+	t.Cleanup(func() { orchestrator.unlist(testSnapshot2, false) })
 	data := disk(20, "snapshot")
-	lists, brought := host.takeSnapshot(t, testSnapshot, data)
+	lists, brought := host.takeSnapshot(t, testSnapshot2, data)
 	if brought != len(data) {
 		t.Errorf("%d blocks brought", brought)
 	}
@@ -176,9 +177,9 @@ func TestSnapshotOfVMWithoutCopies(t *testing.T) {
 	if p := copies(stores[:1], data, 1, 1); p != "" {
 		t.Fatal(p)
 	}
-	orchestrator.list(testSnapshot, lists, host, 2)
+	orchestrator.list(testSnapshot2, lists, host, 2)
 	host.guests.ask()
-	eventually(t, "two copies elsewhere", wholeSnapshots(testSnapshot, stores, stores[1:]...))
+	eventually(t, "two copies elsewhere", wholeSnapshots(testSnapshot2, stores, stores[1:]...))
 	eventually(t, "and none here", func() string { return copies(stores[:1], data, 0, 0) })
 
 	stores[1].damage(t, data[3])
@@ -188,7 +189,7 @@ func TestSnapshotOfVMWithoutCopies(t *testing.T) {
 	}
 	stores[1].dropDamaged(context.Background(), c)
 	eventually(t, "repaired", func() string { return copies(stores[1:], data, 2, 2) })
-	eventually(t, "and whole again", wholeSnapshots(testSnapshot, stores, stores[1:]...))
+	eventually(t, "and whole again", wholeSnapshots(testSnapshot2, stores, stores[1:]...))
 }
 
 // The copy that is left is never deleted: not when the VM comes to its node, nor when the
@@ -196,23 +197,23 @@ func TestSnapshotOfVMWithoutCopies(t *testing.T) {
 func TestLastSnapshotCopyStays(t *testing.T) {
 	orchestrator.unlist(testVM, false)
 	stores := startStores(t, 2)
-	t.Cleanup(func() { orchestrator.unlist(testSnapshot, false) })
+	t.Cleanup(func() { orchestrator.unlist(testSnapshot3, false) })
 	data := disk(20, "snapshot")
-	lists, _ := stores[0].takeSnapshot(t, testSnapshot, data)
-	orchestrator.list(testSnapshot, lists, stores[0], 1)
+	lists, _ := stores[0].takeSnapshot(t, testSnapshot3, data)
+	orchestrator.list(testSnapshot3, lists, stores[0], 1)
 	stores[0].guests.ask()
-	eventually(t, "copied", wholeSnapshots(testSnapshot, stores, stores[1]))
+	eventually(t, "copied", wholeSnapshots(testSnapshot3, stores, stores[1]))
 	stores[0].stop()
 	orchestrator.remove(stores[0].id())
-	orchestrator.list(testSnapshot, lists, stores[1], 1)
+	orchestrator.list(testSnapshot3, lists, stores[1], 1)
 	stores[1].guests.ask()
 	time.Sleep(4 * SyncInterval)
 	sameDisk(t, stores[1].readSnapshot(t, lists), data)
 
 	orchestrator.mu.Lock()
-	snap := orchestrator.vms[testSnapshot]
+	snap := orchestrator.vms[testSnapshot3]
 	snap.Places = []int{}
-	orchestrator.vms[testSnapshot] = snap
+	orchestrator.vms[testSnapshot3] = snap
 	orchestrator.mu.Unlock()
 	stores[1].guests.ask()
 	time.Sleep(4 * SyncInterval)
