@@ -33,7 +33,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 HOST, OLD, NEW, ORCHESTRATOR = "192.168.122.1", "192.168.122.10", "192.168.122.20", "192.168.122.30"
 INTERNET = "203.0.113.9"
 TOKEN, MACHINE_ID, VM_ID, NODE_ID = "relay-token", "machine-id", "vm-1", "node-1"
-SUBNET = 3
+SUBNET = 4  # nodes are in 10.20.4.x, their system VMs in 10.20.5.x
 PEERS = 150
 MAX_MEMORY_MB = 40  # for the program with 150 peers
 KERNEL_WIREGUARD = subprocess.run(
@@ -151,9 +151,15 @@ VOLATILE = {"timestamp", "uptime_seconds", "cpu_percent", "memory_percent", "end
             "tx_bytes", "registration_age_seconds", "added_at", "age_seconds", "last_run", "total_runs", "message"}
 
 
+# Another relay's network. The old one knew only relays with a /24.
+OTHER_RELAY, OTHER_RELAY_OLD = "10.20.8.0/23", "10.20.8.0/24"
+
+
 def comparable(v, key=""):
     if key in VOLATILE:
         return "..."
+    if v == OTHER_RELAY_OLD:
+        return OTHER_RELAY
     if isinstance(v, dict):
         return {k: comparable(x, k) for k, x in v.items()}
     if isinstance(v, list):
@@ -163,7 +169,8 @@ def comparable(v, key=""):
 
 def same(what: str, method: str, path: str, body=None, token=TOKEN, differs="", port=8080):
     """Asks both. With `differs`, the codes must be the two given there."""
-    old, new = ask(OLD, method, path, body, token, port), ask(NEW, method, path, body, token, port)
+    for_old = {**body, "allowed_ips": OTHER_RELAY_OLD} if isinstance(body, dict) and body.get("allowed_ips") == OTHER_RELAY else body
+    old, new = ask(OLD, method, path, for_old, token, port), ask(NEW, method, path, body, token, port)
     if differs:
         old_code, new_code, why = differs
         return ok((old[0], new[0]) == (old_code, new_code), f"{what}: {old_code} is now {new_code}, {why}")
@@ -213,9 +220,9 @@ def compare():
     same("same address, new key", "POST", add, {**a_node, "public_key": renewed})
     same("the old key is out", "GET", "/api/relay/wireguard")
 
-    r = {"public_key": relay, "endpoint": "198.51.100.7:51820", "allowed_ips": "10.20.9.0/24", "relay_id": "relay-9"}
+    r = {"public_key": relay, "endpoint": "198.51.100.7:51820", "allowed_ips": OTHER_RELAY, "relay_id": "relay-8"}
     same("add a relay", "POST", "/api/relay/add-relay-peer", r)
-    same("relay without /24", "POST", "/api/relay/add-relay-peer", {**r, "allowed_ips": "10.20.9.1/32"})
+    same("relay with one address", "POST", "/api/relay/add-relay-peer", {**r, "allowed_ips": "10.20.8.1/32"})
     same("relay without a field", "POST", "/api/relay/add-relay-peer", {"public_key": relay})
     read_all("with a relay")
     same("cleanup", "POST", "/api/relay/cleanup", {})
@@ -254,12 +261,12 @@ def compare():
 
 # ── Traffic ──────────────────────────────────────────────────────────────────
 
-def add_node(relay_key: str, name: str, address: str, last: int) -> str:
+def add_node(relay_key: str, name: str, address: str, ip: str) -> str:
     """A machine with a tunnel to the new relay and a web server."""
     add_machine(name, address)
     private, public = new_key()
-    ask(NEW, "POST", "/api/relay/add-peer", {"public_key": public, "allowed_ips": f"10.20.{SUBNET}.{last}/32", "persistent_keepalive": 25})
-    add_client(name, f"wg-{name}", private, f"10.20.{SUBNET}.{last}", NEW, relay_key)
+    ask(NEW, "POST", "/api/relay/add-peer", {"public_key": public, "allowed_ips": f"{ip}/32", "persistent_keepalive": 25})
+    add_client(name, f"wg-{name}", private, ip, NEW, relay_key)
     return public
 
 
@@ -268,14 +275,14 @@ def curl(name: str, url: str) -> str:
 
 
 def traffic(relay_key: str, folder: pathlib.Path):
-    first = add_node(relay_key, "first", "192.168.122.41", 11)
-    add_node(relay_key, "second", "192.168.122.42", 12)
+    one, two, relay = f"10.20.{SUBNET}.11", f"10.20.{SUBNET + 1}.12", f"10.20.{SUBNET}.254"
+    first = add_node(relay_key, "first", "192.168.122.41", one)
+    add_node(relay_key, "second", "192.168.122.42", two)
     for name in ("first", "second"):
         page = folder / name
         page.mkdir()
         (page / "index.html").write_text(f"{name}\n")
         start(name, f"exec python3 -m http.server --directory {page} 45000", folder / f"{name}.log")
-    one, two, relay = (f"10.20.{SUBNET}.{n}" for n in (11, 12, 254))
 
     eventually(lambda: curl("first", f"http://{two}:45000") == "second", "nodes reach each other through the relay")
     eventually(lambda: curl("orch", f"http://{one}:45000") == "first", "the orchestrator reaches a node")
@@ -372,7 +379,7 @@ ip -n many link set wg{n} up""")
     took = (time.time() - began) / 200 * 1000
     after = memory_mb(pid)
     ok(after <= MAX_MEMORY_MB, f"program uses {after} MB with {PEERS + 5} peers (with a few: {before} MB); peer list in {took:.0f} ms")
-    ok(curl("first", f"http://10.20.{SUBNET}.12:45000") == "second", "traffic still flows")
+    ok(curl("first", f"http://10.20.{SUBNET + 1}.12:45000") == "second", "traffic still flows")
 
 
 # ── Set-up ───────────────────────────────────────────────────────────────────
@@ -435,7 +442,7 @@ def run(program: str, folder: pathlib.Path):
     private, relay_key = new_key()
     orchestrator_private, orchestrator_key = new_key()
     Host.state = json.dumps({"wireGuardPrivateKey": private, "wireGuardPublicKey": relay_key,
-                             "relaySubnet": f"10.20.{SUBNET}.0/24", "authToken": TOKEN}).encode()
+                             "relaySubnet": f"10.20.{SUBNET}.0/23", "authToken": TOKEN}).encode()
     sh(f"""ip link set lo up; ip link add br0 type bridge; ip addr add {HOST}/24 dev br0; ip link set br0 up
 ip addr add {INTERNET}/32 dev lo; ip netns attach host $$""")
     threading.Thread(target=ThreadingHTTPServer(("", 5100), Host).serve_forever, daemon=True).start()

@@ -29,11 +29,16 @@ const (
 type identity struct {
 	key    wgtypes.Key
 	token  string // what callers of the API's POST routes must show
-	subnet byte   // x in 10.20.x.0/24
+	subnet byte   // x in 10.20.x.0/23, always even
 }
 
+// subnetBits: a relay has two blocks of 256 addresses. Nodes and the relay are in
+// the first, the system VMs of those nodes in the second (RelaySubnetLayout in
+// DeCloud.Shared).
+const subnetBits = 23
+
 func (id identity) network() netip.Prefix {
-	return netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 20, id.subnet, 0}), 24)
+	return netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 20, id.subnet, 0}), subnetBits)
 }
 
 func (id identity) tunnelIP() netip.Addr {
@@ -123,15 +128,16 @@ func (a *nodeAgent) identity(ctx context.Context) (identity, error) {
 	return id, err
 }
 
-// parseSubnet accepts "3", "10.20.3.0" and "10.20.3.0/24". Subnet 0 is the
-// orchestrator's own.
+// parseSubnet accepts "4", "10.20.4.0" and "10.20.4.0/23", also with the /24 of an
+// identity from before. Subnet 0 is the orchestrator's own, and an odd one is the
+// second half of another.
 func parseSubnet(s string) (byte, error) {
 	number := s
 	if parts := strings.Split(s, "."); len(parts) == 4 && parts[0] == "10" && parts[1] == "20" {
 		number = parts[2]
 	}
 	n, err := strconv.ParseUint(number, 10, 8)
-	if err != nil || n == 0 {
+	if err != nil || n == 0 || n%2 != 0 {
 		return 0, fmt.Errorf("relay subnet %q is not usable", s)
 	}
 	return byte(n), nil

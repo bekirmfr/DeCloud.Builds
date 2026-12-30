@@ -113,7 +113,7 @@ func setUpTunnel(id identity, orchestrator wgtypes.PeerConfig, saved *state) (tu
 	if err := netlink.LinkSetMTU(link, tunnelMTU); err != nil {
 		return nil, fmt.Errorf("MTU: %w", err)
 	}
-	addr := ipNet(netip.PrefixFrom(id.tunnelIP(), 24))
+	addr := ipNet(netip.PrefixFrom(id.tunnelIP(), subnetBits))
 	if err := netlink.AddrReplace(link, &netlink.Addr{IPNet: &addr}); err != nil {
 		return nil, fmt.Errorf("address: %w", err)
 	}
