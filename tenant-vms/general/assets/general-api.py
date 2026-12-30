@@ -3,6 +3,7 @@
 import http.server
 import socketserver
 import os
+import shutil
 import socket
 from email.utils import formatdate
 
@@ -13,7 +14,12 @@ DIRECTORY = "/var/www"
 # substituted from VM_NAME at orchestrator render time, so this resolves
 # to the VM's friendly name (e.g., "bu4-2770"). Same boundary the DHT
 # dashboard's _send_file_with_substitution uses for its placeholders.
-SUBSTITUTIONS = {"{{VM_NAME}}": socket.gethostname()}
+SUBSTITUTIONS = {
+    "{{VM_NAME}}": socket.gethostname(),
+    "{{REMOVE_COMMAND}}": "sudo systemctl disable --now welcome"
+    if shutil.which("systemctl")
+    else "rc-update del welcome && rc-service welcome stop",
+}
 
 CACHE_DURATION = {
     '.html': 300, '.css': 86400, '.js': 86400,
