@@ -27,7 +27,7 @@ libssl3-3.5.10-r0
 libunistring-1.4.2-r0
 liburing-2.15-r0
 libuuid-2.42.4-r3
-musl-1.2.6-r7
+musl-1.2.6-r9
 ncurses-terminfo-base-6.6_p20261114-r0
 nghttp2-libs-1.71.0-r0
 numactl-2.0.19-r0
