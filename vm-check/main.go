@@ -21,6 +21,7 @@ type step struct {
 	Starts        [][]byte        `json:"starts"`
 	Pieces        int             `json:"pieces"`
 	StepsPerPiece int             `json:"stepsPerPiece"`
+	FirstStep     uint64          `json:"firstStep"`
 	Result        json.RawMessage `json:"result"`
 }
 
@@ -48,7 +49,11 @@ func check(s *server) error {
 		return err
 	}
 	for now.Result == nil {
-		states := workAll(now.Starts, now.Pieces, now.StepsPerPiece)
+		states := workAll(now.Starts, now.Pieces, now.StepsPerPiece, now.FirstStep)
+		// This small message stops the server's clock, so the answers don't count as work on a slow line.
+		if err := s.ask("processor-done", map[string]any{"fingerprint": fingerprint(states)}, nil); err != nil {
+			return err
+		}
 		now = step{}
 		if err := s.ask("processor", map[string]any{"states": states}, &now); err != nil {
 			return err
