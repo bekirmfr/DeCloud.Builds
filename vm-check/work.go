@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"math/bits"
 	"runtime"
@@ -23,12 +24,12 @@ func next(x, step uint64) uint64 {
 	return (sum & prime) + (sum >> 61)
 }
 
-func runPiece(before, after []byte, piece, steps int) {
+func runPiece(before, after []byte, piece, steps int, firstStep uint64) {
 	a := binary.LittleEndian.Uint64(before) & prime
 	b := binary.LittleEndian.Uint64(before[8:]) & prime
 	c := binary.LittleEndian.Uint64(before[16:]) & prime
 	d := binary.LittleEndian.Uint64(before[24:]) & prime
-	step := uint64(piece) * uint64(steps)
+	step := firstStep + uint64(piece)*uint64(steps)
 	for end := step + uint64(steps); step < end; step++ {
 		a, b, c, d = next(a, step), next(b, step), next(c, step), next(d, step)
 	}
@@ -39,21 +40,30 @@ func runPiece(before, after []byte, piece, steps int) {
 }
 
 // run does all pieces of the work of one start: what each of them ends with, one after the other.
-func run(start []byte, pieces, steps int) []byte {
+func run(start []byte, pieces, steps int, firstStep uint64) []byte {
 	states := make([]byte, pieces*stateBytes)
 	before := start
 	for i := 0; i < pieces; i++ {
 		after := states[i*stateBytes : (i+1)*stateBytes]
-		runPiece(before, after, i, steps)
+		runPiece(before, after, i, steps, firstStep)
 		before = after
 	}
 	return states
 }
 
+// fingerprint stands for these answers, see ProcessorWork.Fingerprint.
+func fingerprint(states [][]byte) []byte {
+	hash := sha256.New()
+	for _, state := range states {
+		hash.Write(state)
+	}
+	return hash.Sum(nil)
+}
+
 // workAll uses every processor of the VM. Each takes the next start when it is done with one.
-func workAll(starts [][]byte, pieces, steps int) [][]byte {
+func workAll(starts [][]byte, pieces, steps int, firstStep uint64) [][]byte {
 	states := make([][]byte, len(starts))
-	onAll(len(starts), func(i int) { states[i] = run(starts[i], pieces, steps) })
+	onAll(len(starts), func(i int) { states[i] = run(starts[i], pieces, steps, firstStep) })
 	return states
 }
 

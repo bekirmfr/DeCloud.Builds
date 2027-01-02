@@ -12,8 +12,13 @@ func TestSameCalculationAsTheServer(t *testing.T) {
 	for i := range start {
 		start[i] = byte((i + 1) * 7)
 	}
-	const want = "111be2a63f11e8132de7b33fb460ea0d22a314302bcbb10106adb7d55352b90aa7d74ae09bfcfc010c318103cc177a1635b1985f684d09007cd1092df1384a0a21dfceead24e8808dda8bbfd2bdff70ffe8c7583e8b682093b79c9e04a7b8a17"
-	for i, got := range workAll([][]byte{start, start, start}, 3, 1000) {
+	const want = "61a5873e72d4e607eda7494be19d9c151cea3fa0b6ac02001ca9165f35748a0a8d8bcf74ca14a01fd6277fa0befe73125ebe719a5e22d614d7f6c809dc2a210370429a0461c5751700017e35525ebe12310a52615ebd630468ad07dd64bc551d"
+	const wantFingerprint = "3b40e11d99850c4e193668de6ec1f4e163af07be68682659e0cf6e1cbc14e9f1"
+	states := workAll([][]byte{start, start, start}, 3, 1000, 1<<53-5)
+	if got := hex.EncodeToString(fingerprint(states)); got != wantFingerprint {
+		t.Errorf("got fingerprint %s, want %s", got, wantFingerprint)
+	}
+	for i, got := range states {
 		if hex.EncodeToString(got) != want {
 			t.Errorf("start %d: got %x, want %s", i, got, want)
 		}
@@ -57,7 +62,7 @@ func BenchmarkSteps(b *testing.B) {
 	start, after := make([]byte, stateBytes), make([]byte, stateBytes)
 	started := time.Now()
 	for range b.N {
-		runPiece(start, after, 1, 1_000_000)
+		runPiece(start, after, 1, 1_000_000, 0)
 	}
 	b.ReportMetric(4*float64(b.N)/time.Since(started).Seconds(), "Msteps/s")
 }
